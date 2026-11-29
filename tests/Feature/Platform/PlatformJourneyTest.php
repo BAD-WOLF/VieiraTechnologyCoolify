@@ -186,15 +186,29 @@ it('uses the default branch of a public GitHub repository that has no main branc
         ->docker_compose_location->toBe('/docker-compose.yml');
 })->with(['master', 'develop']);
 
-it('keeps the branch it has when the GitHub API is rate limited, and reports a repository that does not exist', function () {
+it('asks the Git protocol for the default branch when the GitHub API is rate limited, and reports a repository that does not exist', function () {
     $world = journeyWorld();
+    $limited = Http::response(['message' => 'API rate limit exceeded for 203.0.113.7.'], 403, ['X-RateLimit-Remaining' => '0', 'X-RateLimit-Reset' => (string) now()->addHour()->timestamp]);
     Http::fake([
-        'https://api.github.com/repos/someone/limited/*' => Http::response(['message' => 'API rate limit exceeded for 203.0.113.7.'], 403, ['X-RateLimit-Remaining' => '0', 'X-RateLimit-Reset' => (string) now()->addHour()->timestamp]),
+        'https://api.github.com/repos/someone/limited/*' => $limited,
+        'https://api.github.com/repos/someone/quiet/*' => $limited,
         'https://api.github.com/repos/someone/missing*' => Http::response(['message' => 'Not Found'], 404, ['X-RateLimit-Remaining' => '57']),
+        // The reference advertisement of smart HTTP: the first line has symref=HEAD:refs/heads/<branch>.
+        'https://github.com/someone/limited.git/info/refs*' => Http::response("001e# service=git-upload-pack\n0000"
+            .'00a1'.str_repeat('a', 40)." HEAD\0multi_ack thin-pack side-band symref=HEAD:refs/heads/master object-format=sha1 agent=git/github\n0000"),
+        'https://github.com/someone/quiet.git/info/refs*' => Http::response('', 503),
     ]);
 
     journeyNewResource(PublicGitRepository::class, $world)
         ->set('repository_url', 'https://github.com/someone/limited')
+        ->call('loadBranch')
+        ->assertNotDispatched('error')
+        ->assertSet('git_branch', 'master')
+        ->assertSet('branchFound', true);
+
+    // Nothing tells the branch: the guess stays, as before.
+    journeyNewResource(PublicGitRepository::class, $world)
+        ->set('repository_url', 'https://github.com/someone/quiet')
         ->call('loadBranch')
         ->assertNotDispatched('error')
         ->assertSet('git_branch', 'main')

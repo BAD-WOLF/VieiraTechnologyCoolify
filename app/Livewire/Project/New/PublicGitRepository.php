@@ -200,6 +200,8 @@ class PublicGitRepository extends Component
         } catch (\Throwable $e) {
             // Only a rate limited API keeps the guessed branch: a repository without "main" uses its default branch.
             if (str($e->getMessage())->contains('rate limit')) {
+                // The Git protocol still tells the default branch (it has no such limit).
+                $this->git_branch = \App\Services\Platform\GitRemote::defaultBranch($this->repository_url) ?? $this->git_branch;
                 $this->selectedBranch = $this->git_branch;
                 $this->branchFound = true;
 
