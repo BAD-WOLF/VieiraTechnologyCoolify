@@ -653,14 +653,15 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $composeFile = PlatformGate::harden($this->application, convertToArray($composeFile), (int) $this->application_deployment_queue->server_id, $this->pull_request_id);
             }
 
-            $unrouted = $this->services_without_http(array_map('strval', array_keys((array) data_get($composeFile, 'services', []))));
+            $serviceNames = array_map('strval', array_keys((array) data_get(convertToArray($composeFile), 'services', [])));
+            $unrouted = $this->services_without_http($serviceNames);
             if ($unrouted !== []) {
                 $composeFile = ServiceProtocols::withoutProxyLabels(convertToArray($composeFile), array_keys($unrouted));
                 foreach ($unrouted as $service => $found) {
                     $this->application_deployment_queue->addLogEntry("Service {$service} gets no proxy route: a deployment found that port {$found['port']} speaks {$found['protocol']}, not HTTP.");
                 }
             }
-            $upstreamHosts = $this->compose_upstream_hosts(array_map('strval', array_keys((array) data_get($composeFile, 'services', []))));
+            $upstreamHosts = $this->compose_upstream_hosts($serviceNames);
             if ($upstreamHosts !== []) {
                 $composeFile = ServiceProtocols::withUpstreamHosts(convertToArray($composeFile), $upstreamHosts, $this->application->uuid);
                 foreach ($upstreamHosts as $service => $host) {

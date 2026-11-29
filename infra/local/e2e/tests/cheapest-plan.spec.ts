@@ -141,7 +141,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await expect(page.getByText('Domains for php-fpm')).toHaveCount(0);
         });
 
-        await test.step('nginx serves its domain once the proxy sends the Host it answers', async () => {
+        await test.step('nginx serves its domain once the proxy sends the Host it answers', () => withToasts(async () => {
             const domain = (await page.locator('[id="parsedServiceDomains.nginx.domain"]').inputValue()).split(',')[0];
             const status = async () => {
                 const tab = await page.context().newPage();
@@ -152,15 +152,31 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             };
             // Through the real proxy: the default server of the image answers the domain.
             expect(await status()).toBe(404);
-            await page.locator('[id="parsedServiceDomains.nginx.upstream_host"]').fill('localhost');
+            // What the page shows when a wait fails (the log of the deployment, a toast).
+            const explained = async (what: string, wait: () => Promise<unknown>) => {
+                try {
+                    await wait();
+                } catch (error) {
+                    const end = (await page.locator('body').innerText().catch(() => '')).slice(-4000);
+                    throw new Error(`${what}: ${(error as Error).message}\n\nEnd of the page:\n${end}`);
+                }
+            };
+            const upstreamHost = page.locator('[id="parsedServiceDomains.nginx.upstream_host"]');
+            await upstreamHost.fill('localhost');
             await page.locator('form').filter({ has: page.locator('#application\\.docker_compose_location') }).getByRole('button', { name: 'Save' }).click();
-            await page.getByRole('button', { name: 'Deploy' }).first().click();
-            const logged = (text: RegExp) => expect(page.getByText(text).first()).toBeVisible({ timeout: 20 * 60_000 });
+            await explained('saving the Host', () => expect(page.getByText('Application settings updated!').first()).toBeVisible({ timeout: 60_000 }));
+            // Saved: a new deployment reads it.
+            await page.reload();
+            await expect(upstreamHost).toHaveValue('localhost', { timeout: 60_000 });
+            await page.getByRole('button', { name: /^(Redeploy|Deploy)$/ }).first().click();
+            await explained('opening the deployment', () => page.waitForURL(/\/deployment\/[^/]+$/, { timeout: 60_000 }));
+            const logged = (text: RegExp) => explained(`the deployment log line ${text}`, () => expect(page.getByText(text).first()).toBeVisible({ timeout: 8 * 60_000 }));
             await logged(/The proxy sends Host: localhost to service nginx/);
             await logged(/Gracefully shutting down build container/);
+            await expect(page.getByText(/Ignored the Host set for service nginx/)).toHaveCount(0);
             // Now the server of the application answers (without its dependencies, with an error, not 404).
             await expect.poll(status, { timeout: 120_000 }).not.toBe(404);
-        });
+        }));
     } finally {
         await context.close();
     }
