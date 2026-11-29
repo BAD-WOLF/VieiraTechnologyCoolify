@@ -90,6 +90,12 @@ it('says nothing about an HTTP server that serves its domain, or that answers ev
     'redirects' => [['svc.example.com' => '302', 'localhost' => '302']],
 ]);
 
+it('tells an HTTP server that is up from an application that fails behind it', function () {
+    $diagnosis = ServiceProtocols::diagnose('web', 80, ['protocol' => 'http', 'detail' => '', 'statuses' => ['app.example.com' => '502', 'localhost' => '502']], ['app.example.com']);
+
+    expect($diagnosis)->toBe([['warning', 'Service web answers 502 for app.example.com on port 80: its HTTP server is up, but the application behind it fails. Its log says why.']]);
+});
+
 it('counts an error of the application as another server answering', function () {
     // The repository of the report: a default server says 404, the application (without its
     // dependencies) says 500 for localhost.

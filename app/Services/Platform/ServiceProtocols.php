@@ -153,7 +153,7 @@ final class ServiceProtocols
         $route = $unrouted ? "Its domain ({$domains}) was removed" : "Remove its domain ({$domains})";
 
         return match ($result['protocol']) {
-            'http' => self::virtualHosts($service, $port, $result['statuses'], $hosts),
+            'http' => [...self::virtualHosts($service, $port, $result['statuses'], $hosts), ...self::applicationErrors($service, $port, $result['statuses'], $hosts)],
             'https' => [['warning', "Service {$service} speaks HTTPS on port {$port}: the proxy sends it plain HTTP, so {$domains} fails. Make it listen with plain HTTP on that port (the proxy handles TLS)."]],
             'fastcgi' => [['error', "Service {$service} speaks FastCGI on port {$port}, not HTTP: a domain there can only answer 502. {$route}; the HTTP server of the application reaches it at {$service}:{$port}."]],
             'tcp' => [['error', "Service {$service} does not speak HTTP on port {$port} (it answered \"{$result['detail']}\"): a domain there can only answer 502. {$route}; the other services reach it at {$service}:{$port}."]],
@@ -193,6 +193,24 @@ final class ServiceProtocols
             $services[$service] = [...$result, 'commit' => $commit, 'checked_at' => now()->toIso8601String()];
         }
         $application->forceFill(['compose_analysis' => json_encode(['services' => $services])])->saveQuietly();
+    }
+
+    /**
+     * The HTTP server answers, but what runs behind it fails: the container works, the
+     * application does not.
+     *
+     * @param  array<string, string>  $statuses  HTTP status by Host header
+     * @param  list<string>  $hosts
+     * @return list<array{0: string, 1: string}>
+     */
+    private static function applicationErrors(string $service, int $port, array $statuses, array $hosts): array
+    {
+        $failing = array_values(array_filter($hosts, fn (string $host) => ($statuses[$host][0] ?? '') === '5'));
+        if ($failing === []) {
+            return [];
+        }
+
+        return [['warning', "Service {$service} answers {$statuses[$failing[0]]} for ".implode(', ', $failing)." on port {$port}: its HTTP server is up, but the application behind it fails. Its log says why."]];
     }
 
     /**
