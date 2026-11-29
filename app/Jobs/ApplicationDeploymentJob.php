@@ -198,6 +198,11 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     /** Bind mounts of paths the repository has, from its Docker Compose file. */
     private array $repository_mounts = [];
 
+    /** How long (seconds) the probes of the routed services wait for a server that is starting, and how often they try. */
+    private int $probe_wait = 30;
+
+    private int $probe_interval = 3;
+
     /** How the containers were started, to start them again without a route: [command, in the helper]. */
     private ?array $compose_up = null;
 
@@ -1954,18 +1959,28 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $upstreamHosts = $this->compose_upstream_hosts(array_map('strval', array_keys($routes)));
         $found = [];
         $notHttp = [];
+        // The containers start together: what has not answered yet gets the same time to start.
+        $deadline = time() + $this->probe_wait;
         foreach ($routes as $service => $route) {
             if (! isset($running[$service])) {
                 continue;
             }
-            // Without a port in the domain, the proxy uses the one the container exposes.
-            $results = [];
             $hosts = isset($upstreamHosts[$service]) ? [$upstreamHosts[$service]] : $route['hosts'];
-            foreach ($route['port'] !== null ? [$route['port']] : $this->exposed_ports($running[$service]) as $port) {
-                $results[$port] = ServiceProtocols::parse((string) instant_remote_process(
-                    [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, array_values(array_unique([...$hosts, 'localhost', $service])))], $this->server, false
-                ));
-            }
+            // Without a port in the domain, the proxy uses the one the container exposes.
+            $ports = $route['port'] !== null ? [$route['port']] : $this->exposed_ports($running[$service]);
+            do {
+                $results = [];
+                foreach ($ports as $port) {
+                    $results[$port] = ServiceProtocols::parse((string) instant_remote_process(
+                        [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, array_values(array_unique([...$hosts, 'localhost', $service])))], $this->server, false
+                    ));
+                }
+                // A container runs before its server listens: a closed or silent port may be starting.
+                $starting = ! ServiceProtocols::answered($results) && time() < $deadline;
+                if ($starting) {
+                    sleep($this->probe_interval);
+                }
+            } while ($starting);
             foreach (ServiceProtocols::conclusive($results) as $port => $result) {
                 $found[$service] ??= ['protocol' => $result['protocol'], 'port' => $port, 'detail' => $result['detail']];
                 foreach (ServiceProtocols::diagnose($service, $port, $result, $hosts, $unroutable, $this->original_service_name($service)) as [$level, $message]) {

@@ -234,6 +234,23 @@ final class ServiceProtocols
      * @param  array<int, array{protocol: string, detail: string, statuses: array<string, string>}>  $results  by port
      * @return array<int, array{protocol: string, detail: string, statuses: array<string, string>}>
      */
+    /**
+     * Whether a port of the service answered something that tells what it speaks: a container can
+     * run before its server listens, so a port that is closed or silent may still be starting.
+     *
+     * @param  array<int, array{protocol: string}>  $results
+     */
+    public static function answered(array $results): bool
+    {
+        foreach ($results as $result) {
+            if (in_array($result['protocol'] ?? null, ['http', 'https', 'fastcgi', 'tcp'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public static function conclusive(array $results): array
     {
         $rank = fn (array $result) => match ($result['protocol']) {

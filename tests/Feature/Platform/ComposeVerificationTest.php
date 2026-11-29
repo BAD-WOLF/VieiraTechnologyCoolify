@@ -154,6 +154,19 @@ it('counts an error of the application as another server answering', function ()
     expect($diagnosis[0][1])->toContain('answers 404 for app.example.com but 500 for localhost');
 });
 
+it('tells whether a port of a service answered what it speaks', function (array $protocols, bool $answered) {
+    expect(ServiceProtocols::answered(array_map(fn (string $protocol) => ['protocol' => $protocol], $protocols)))->toBe($answered);
+})->with([
+    'HTTP' => [['http'], true],
+    'FastCGI on one port, nothing on another' => [['closed', 'fastcgi'], true],
+    'TCP' => [['tcp'], true],
+    'HTTPS' => [['https'], true],
+    'closed' => [['closed'], false],
+    'silent' => [['silent', 'closed'], false],
+    'the probe failed' => [['unknown'], false],
+    'no port' => [[], false],
+]);
+
 it('keeps the most conclusive probe of a service that exposes several ports', function () {
     $fastcgi = ['protocol' => 'fastcgi', 'detail' => '', 'statuses' => []];
     $closed = ['protocol' => 'closed', 'detail' => '', 'statuses' => []];

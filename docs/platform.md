@@ -430,7 +430,9 @@ plataforma usam root.
   healthcheck, com as últimas linhas do log dele (um que sai com 0 fez o seu trabalho). Assim se separa
   falha de build, de início e de aplicação que roda mas não funciona.
 - Cada porta que o proxy roteia é testada pelo que responde, nunca pelo nome do serviço: HTTP, HTTPS,
-  FastCGI, TCP (um servidor que fala primeiro ou responde outra coisa), silenciosa ou fechada. Um
+  FastCGI, TCP (um servidor que fala primeiro ou responde outra coisa), silenciosa ou fechada. Como um
+  container roda antes de o servidor dele ouvir, uma porta fechada ou silenciosa é testada de novo por
+  até 30 segundos (para todos os serviços juntos) antes de o deploy concluir. Um
   serviço que não fala HTTP (php-fpm, um banco) perde o domínio e a rota (um domínio ali só daria 502),
   sobe de novo sem eles, e os serviços que dependem dele (`depends_on`) são reiniciados para achar o
   container novo. A tela da aplicação diz por que ele não tem domínio.
