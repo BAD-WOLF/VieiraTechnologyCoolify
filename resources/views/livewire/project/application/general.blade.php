@@ -46,7 +46,14 @@
                                 !$application->settings->is_raw_compose_deployment_enabled)
                             <h3 class="pt-6">Domains</h3>
                             @foreach (data_get($parsedServices, 'services') as $serviceName => $service)
-                                @if (!isDatabaseImage(data_get($service, 'image')))
+                                @if ($notHttp = \App\Services\Platform\ServiceProtocols::notHttp($application, $serviceName))
+                                    <div class="text-sm" wire:key="not-http-{{ $serviceName }}">
+                                        <span class="font-bold">{{ $serviceName }}</span>: no domain. A deployment found
+                                        that port {{ $notHttp['port'] }} speaks {{ $notHttp['protocol'] }}, not HTTP, so a
+                                        proxy could only answer 502 there. The other services reach it at
+                                        {{ $serviceName }}:{{ $notHttp['port'] }}.
+                                    </div>
+                                @elseif (!isDatabaseImage(data_get($service, 'image')))
                                     <div class="flex items-end gap-2">
                                         <x-forms.input
                                             helper="You can specify one domain with path or more with comma. You can specify a port to bind the domain to.<br><br><span class='text-helper'>Example</span><br>- http://app.coolify.io,https://cloud.coolify.io/dashboard<br>- http://app.coolify.io/api/v3<br>- http://app.coolify.io:3000 -> app.coolify.io will point to port 3000 inside the container. "

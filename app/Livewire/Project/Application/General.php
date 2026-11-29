@@ -331,6 +331,11 @@ class General extends Component
     {
         try {
             $this->authorize('update', $this->application);
+            if ($found = \App\Services\Platform\ServiceProtocols::notHttp($this->application, $serviceName)) {
+                $this->dispatch('error', "Service {$serviceName} speaks {$found['protocol']} on port {$found['port']}, not HTTP: a domain there could only answer 502.");
+
+                return null;
+            }
 
             $uuid = new Cuid2;
             $domain = generateUrl(server: $this->application->destination->server, random: $uuid);

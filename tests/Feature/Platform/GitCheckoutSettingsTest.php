@@ -177,7 +177,7 @@ it('gives the container the script, its settings, the pinned keys and only well-
     ])]);
     $files = GitCheckout::for($application)->files(['config' => ['GC_URL' => 'x'], 'secrets' => ['token' => fn () => 'tok3n']]);
 
-    expect(array_keys($files))->toBe(['git-checkout.sh', 'sync-repository.sh', 'config', 'pinned_known_hosts', 'known_hosts', 'token'])
+    expect(array_keys($files))->toBe(['git-checkout.sh', 'sync-repository.sh', 'probe-service.sh', 'config', 'pinned_known_hosts', 'known_hosts', 'token'])
         ->and($files['git-checkout.sh'])->toBe([file_get_contents(base_path('resources/scripts/git-checkout.sh')), 0700])
         ->and($files['known_hosts'])->toBe([$good."\n", 0600])
         ->and($files['pinned_known_hosts'][0])->toBe(GitCheckout::PINNED_KNOWN_HOSTS)

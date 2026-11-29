@@ -91,22 +91,54 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await expect(page.getByText('Domains for nginx')).toBeVisible();
             await expect(location).toHaveValue('/docker-compose.yml');
             await expect(planErrors).toHaveCount(0);
+            // What the report did: a domain for every service, php-fpm (FastCGI) included.
+            for (const service of ['php-fpm', 'nginx']) {
+                await page.locator('div.flex.items-end').filter({ hasText: `Domains for ${service}` }).getByRole('button', { name: 'Generate Domain' }).click();
+                await expect(page.locator(`[id="parsedServiceDomains.${service.replace('-', '_')}.domain"]`)).not.toHaveValue('', { timeout: 30_000 });
+            }
+            await page.locator('form').filter({ has: location }).getByRole('button', { name: 'Save' }).click();
+            await expect(planErrors).toHaveCount(0);
             await expectBranded(page);
             await screenshot(page, 'cheapest-plan-compose-loaded');
         }));
 
-        await test.step('deploys: the project folder is kept and the host ports become internal', () => withToasts(async () => {
-            // The checkbox of the form components has no id: it is found by its binding.
-            const preserve = page.locator('input[type="checkbox"][wire\\:model="application.settings.is_preserve_repository_enabled"]');
-            await preserve.check();
-            await expect(preserve).toBeChecked();
+        let configuration = '';
+        await test.step('deploys: the project folder is kept by itself and the host ports become internal', () => withToasts(async () => {
+            configuration = page.url();
+            // Nobody turns on "Preserve Repository During Deployment": the mounts of the project do.
             await page.getByRole('button', { name: 'Deploy' }).first().click();
+            await expect(page.getByText(/Preserving the repository on the server \(turned on for this application\): php-fpm mounts \. at \/app\//).first()).toBeVisible({ timeout: 5 * 60_000 });
             await expect(page.getByText(/Service "php-fpm": host ports .* are not published on the platform/).first()).toBeVisible({ timeout: 5 * 60_000 });
             await expect(page.getByText('Pulling & building required images.').first()).toBeVisible({ timeout: 5 * 60_000 });
             await expect(page.getByText(/mounts a directory of the project/)).toHaveCount(0);
             await expect(planErrors).toHaveCount(0);
             await screenshot(page, 'cheapest-plan-compose-deploying');
         }));
+
+        await test.step('after the start: php-fpm loses its domain, nginx and Composer are explained', async () => {
+            const logged = (text: RegExp) => expect(page.getByText(text).first()).toBeVisible({ timeout: 20 * 60_000 });
+            await logged(/New container started\./);
+            // Found by what the port answers, not by the name of the service.
+            await logged(/Service php-fpm speaks FastCGI on port 9001, not HTTP: a domain there can only answer 502\. Its domain .* was removed/);
+            await logged(/Started php-fpm again without a route of the proxy\./);
+            await logged(/Restarted nginx, which depend on them/);
+            // The default server of the image says 404 for the domain; server_name localhost is the application.
+            await logged(/Service nginx answers 404 for .* but \d{3} for localhost on port 80/);
+            await logged(/Service php-fpm: \/app\/vendor\/autoload\.php does not exist in the container/);
+            await logged(/Composer 2 cannot install: ocramius\/package-versions 1\.4\.2 \(composer-plugin-api \^1\.0\.0\), symfony\/flex v1\.5\.3/);
+            await logged(/Gracefully shutting down build container/);
+            await expect(page.getByText(/The image was built and the containers were created, but/)).toHaveCount(0);
+            await screenshot(page, 'cheapest-plan-compose-verified');
+        });
+
+        await test.step('the configuration tells why php-fpm has no domain, and keeps the project folder', async () => {
+            await page.goto(configuration);
+            const preserve = page.locator('input[type="checkbox"][wire\\:model="application.settings.is_preserve_repository_enabled"]');
+            await expect(preserve).toBeChecked({ timeout: 60_000 });
+            await expect(page.getByText(/that port 9001 speaks fastcgi, not HTTP/)).toBeVisible({ timeout: 60_000 });
+            await expect(page.getByText('Domains for nginx')).toBeVisible();
+            await expect(page.getByText('Domains for php-fpm')).toHaveCount(0);
+        });
     } finally {
         await context.close();
     }

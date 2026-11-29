@@ -143,6 +143,7 @@ final class GitCheckout
         $files = [
             'git-checkout.sh' => [File::get(base_path('resources/scripts/git-checkout.sh')), 0700],
             'sync-repository.sh' => [File::get(base_path('resources/scripts/sync-repository.sh')), 0700],
+            'probe-service.sh' => [File::get(base_path('resources/scripts/probe-service.sh')), 0700],
             'config' => [self::configFile($settings['config']), 0600],
             'pinned_known_hosts' => [self::PINNED_KNOWN_HOSTS, 0644],
             'known_hosts' => [self::knownHostsFile((string) $this->application->git_known_hosts), 0600],

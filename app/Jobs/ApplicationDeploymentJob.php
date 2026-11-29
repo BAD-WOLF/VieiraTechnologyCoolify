@@ -18,9 +18,12 @@ use App\Models\StandaloneDocker;
 use App\Models\SwarmDocker;
 use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
+use App\Services\Platform\ComposerDiagnosis;
+use App\Services\Platform\ComposeStart;
 use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
 use App\Services\Platform\RepositoryFiles;
+use App\Services\Platform\ServiceProtocols;
 use App\Traits\EnvironmentVariableAnalyzer;
 use App\Traits\ExecuteRemoteCommand;
 use Carbon\Carbon;
@@ -190,6 +193,12 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     private bool $start_with_repository_files = false;
 
     private bool $repository_files_synced = false;
+
+    /** Bind mounts of paths the repository has, from its Docker Compose file. */
+    private array $repository_mounts = [];
+
+    /** How the containers were started, to start them again without a route: [command, in the helper]. */
+    private ?array $compose_up = null;
 
     private bool $dockerBuildkitSupported = false;
 
@@ -642,6 +651,15 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $composeFile = PlatformGate::harden($this->application, convertToArray($composeFile), (int) $this->application_deployment_queue->server_id, $this->pull_request_id);
             }
 
+            $unrouted = array_keys(array_filter(ServiceProtocols::of($this->application), fn (array $found) => in_array($found['protocol'] ?? null, ServiceProtocols::NOT_HTTP, true)));
+            $unrouted = array_values(array_intersect($unrouted, array_keys((array) data_get($composeFile, 'services', []))));
+            if ($unrouted !== []) {
+                $composeFile = ServiceProtocols::withoutProxyLabels(convertToArray($composeFile), $unrouted);
+                foreach ($unrouted as $service) {
+                    $found = ServiceProtocols::of($this->application)[$service];
+                    $this->application_deployment_queue->addLogEntry("Service {$service} gets no proxy route: a deployment found that port {$found['port']} speaks {$found['protocol']}, not HTTP.");
+                }
+            }
             if ($this->env_filename === RepositoryFiles::ENV) {
                 $composeFile = RepositoryFiles::withApplicationEnvFile(convertToArray($composeFile), RepositoryFiles::directoryOf($this->docker_compose_location), '.env', RepositoryFiles::ENV);
             }
@@ -743,6 +761,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $this->execute_remote_command(
                     ['command' => $command, 'hidden' => true],
                 );
+                $this->compose_up = [$command, false];
             }
         } else {
             if ($this->docker_compose_custom_start_command) {
@@ -760,18 +779,21 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                     $this->execute_remote_command(
                         ['command' => $command, 'hidden' => true],
                     );
+                    $this->compose_up = [$command, false];
                 } else {
                     $command .= $this->compose_env_files($this->workdir);
                     $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->generated_compose} up -d";
                     $this->execute_remote_command(
                         [executeInDocker($this->deployment_uuid, $command), 'hidden' => true],
                     );
+                    $this->compose_up = [$command, true];
                     $this->write_deployment_configurations();
                 }
             }
         }
 
         $this->application_deployment_queue->addLogEntry('New container started.');
+        $this->verify_compose_services();
     }
 
     private function deploy_dockerfile_buildpack()
@@ -1814,6 +1836,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $this->application_deployment_queue->addLogEntry("Service {$mount['service']} mounts {$mount['source']} at {$mount['target']}, which is not in the repository at this commit: Docker creates it empty.");
             } else {
                 $needed[] = "{$mount['service']} mounts {$mount['source']} at {$mount['target']}";
+                $this->repository_mounts[] = $mount;
             }
         }
         if ($needed !== [] && ! $this->preserveRepository) {
@@ -1844,6 +1867,189 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             [RepositoryFiles::syncCommand($this->deployment_uuid, $this->workdir, $this->configuration_dir, $helperImage)],
         );
         $this->repository_files_synced = true;
+    }
+
+    /**
+     * After "docker compose up -d", which returns once the containers exist: containers that did
+     * not start fail the deployment (with their last lines of log), each service the proxy
+     * routes is probed (one that does not speak HTTP loses its domain and its route), and the
+     * Composer dependencies of the repository are checked where it is mounted.
+     */
+    private function verify_compose_services(): void
+    {
+        $compose = Yaml::parse((string) base64_decode((string) $this->docker_compose_base64));
+        $services = array_map('strval', array_keys((array) data_get($compose, 'services', [])));
+        if (! is_array($compose) || $services === []) {
+            return;
+        }
+        $deadline = time() + 90;
+        do {
+            $containers = array_values(array_filter(
+                ComposeStart::parse((string) instant_remote_process([ComposeStart::containersCommand($this->application->uuid)], $this->server, false)),
+                fn (array $container) => in_array($container['service'], $services, true),
+            ));
+            $pending = ComposeStart::pending($containers);
+            if ($pending && time() < $deadline) {
+                sleep(3);
+            }
+        } while ($pending && time() < $deadline);
+
+        $this->check_compose_routes($compose, $containers);
+        $this->check_composer_dependencies($containers);
+
+        $problems = ComposeStart::problems($containers);
+        foreach ($problems as $problem) {
+            $this->application_deployment_queue->addLogEntry("Service {$problem['service']} ({$problem['name']}) {$problem['reason']}. Its last lines of log:", 'stderr');
+            $log = instant_remote_process(['docker logs --tail 30 '.escapeshellarg($problem['name']).' 2>&1'], $this->server, false);
+            $this->application_deployment_queue->addLogEntry(trim((string) $log) ?: '(no output)', 'stderr');
+        }
+        if ($problems !== []) {
+            throw new RuntimeException('The image was built and the containers were created, but '
+                .collect($problems)->map(fn (array $problem) => "{$problem['service']} {$problem['reason']}")->implode('; ')
+                .'. The failure is in the application or in its configuration: see its log above.');
+        }
+    }
+
+    /** @param  list<array{service: string, name: string, state: string}>  $containers */
+    private function check_compose_routes(array $compose, array $containers): void
+    {
+        $routes = ServiceProtocols::routes($compose);
+        if ($routes === []) {
+            return;
+        }
+        $network = $this->pull_request_id === 0 ? $this->application->uuid : "{$this->application->uuid}-{$this->pull_request_id}";
+        instant_remote_process(['docker network connect '.escapeshellarg($network).' '.escapeshellarg($this->deployment_uuid).' >/dev/null 2>&1 || true'], $this->server, false);
+        $running = collect($containers)->where('state', 'running')->pluck('name', 'service');
+        $unroutable = $this->compose_up !== null && ! $this->application->settings->is_raw_compose_deployment_enabled;
+        $found = [];
+        $notHttp = [];
+        foreach ($routes as $service => $route) {
+            if (! isset($running[$service])) {
+                continue;
+            }
+            // Without a port in the domain, the proxy uses the one the container exposes.
+            $results = [];
+            foreach ($route['port'] !== null ? [$route['port']] : $this->exposed_ports($running[$service]) as $port) {
+                $results[$port] = ServiceProtocols::parse((string) instant_remote_process(
+                    [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, [...$route['hosts'], 'localhost', $service])], $this->server, false
+                ));
+            }
+            foreach (ServiceProtocols::conclusive($results) as $port => $result) {
+                $found[$service] ??= ['protocol' => $result['protocol'], 'port' => $port, 'detail' => $result['detail']];
+                foreach (ServiceProtocols::diagnose($service, $port, $result, $route['hosts'], $unroutable) as [$level, $message]) {
+                    $this->application_deployment_queue->addLogEntry($message, $level === 'error' ? 'stderr' : 'stdout');
+                }
+                if (in_array($result['protocol'], ServiceProtocols::NOT_HTTP, true)) {
+                    $notHttp[] = $service;
+                }
+            }
+        }
+        if ($found !== []) {
+            ServiceProtocols::remember($this->application, $found, $this->commit);
+        }
+        if ($notHttp !== [] && $unroutable) {
+            $this->unroute_compose_services(array_values(array_unique($notHttp)), $compose);
+        }
+    }
+
+    /** @return list<int> the TCP ports the image of a container exposes (80 when none: what the proxy uses) */
+    private function exposed_ports(string $container): array
+    {
+        $output = (string) instant_remote_process(['docker inspect -f '.escapeshellarg('{{range $port, $_ := .Config.ExposedPorts}}{{$port}} {{end}}').' '.escapeshellarg($container)], $this->server, false);
+        preg_match_all('#(\d+)/tcp#', $output, $matches);
+        $ports = array_values(array_unique(array_map('intval', $matches[1])));
+
+        return $ports === [] ? [80] : $ports;
+    }
+
+    /**
+     * Starts $services again without the route of the proxy, and (for the main deployment)
+     * without their domains, which could only answer 502.
+     */
+    private function unroute_compose_services(array $services, array $compose): void
+    {
+        if ($this->pull_request_id === 0) {
+            $domains = json_decode((string) $this->application->docker_compose_domains, true) ?: [];
+            $removed = [];
+            foreach ($services as $service) {
+                if (filled(data_get($domains, "{$service}.domain"))) {
+                    $removed[] = "{$service}: ".$domains[$service]['domain'];
+                    unset($domains[$service]);
+                }
+            }
+            if ($removed !== []) {
+                $this->application->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
+                $this->application_deployment_queue->addLogEntry('Removed the domains of services that do not speak HTTP (set them again if a probe was wrong): '.implode('; ', $removed).'.');
+            }
+        }
+        $yaml = Yaml::dump(ServiceProtocols::withoutProxyLabels($compose, $services), 10);
+        $this->docker_compose_base64 = base64_encode($yaml);
+        [$command, $inHelper] = $this->compose_up;
+        $this->execute_remote_command([
+            executeInDocker($this->deployment_uuid, "echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->workdir}{$this->generated_compose} > /dev/null"),
+            'hidden' => true,
+        ]);
+        if (! $inHelper) {
+            $this->execute_remote_command(["echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->application->workdir()}{$this->generated_compose} > /dev/null", 'hidden' => true]);
+        }
+        $this->write_deployment_configurations();
+        $this->execute_remote_command([$inHelper ? executeInDocker($this->deployment_uuid, $command) : $command, 'hidden' => true]);
+        $this->application_deployment_queue->addLogEntry('Started '.implode(', ', $services).' again without a route of the proxy.');
+        // Their new containers have new addresses: what depends on them may still use the old ones.
+        $dependents = ServiceProtocols::dependents($compose, $services);
+        if ($dependents !== [] && str_ends_with($command, ' up -d')) {
+            $restart = substr($command, 0, -strlen(' up -d')).' restart '.implode(' ', array_map('escapeshellarg', $dependents));
+            $this->execute_remote_command([$inHelper ? executeInDocker($this->deployment_uuid, $restart) : $restart, 'hidden' => true]);
+            $this->application_deployment_queue->addLogEntry('Restarted '.implode(', ', $dependents).', which depend on them, so they reach their new containers.');
+        }
+    }
+
+    /**
+     * Where a service mounts a directory of the repository that has composer.json, its
+     * dependencies must be installed where the container sees them; tells why when they are not.
+     *
+     * @param  list<array{service: string, name: string, state: string}>  $containers
+     */
+    private function check_composer_dependencies(array $containers): void
+    {
+        $mounts = array_values(array_filter($this->repository_mounts, fn (array $mount) => $mount['inside']));
+        if ($mounts === []) {
+            return;
+        }
+        $manifests = collect($mounts)->map(fn (array $mount) => ltrim($mount['path'].'/composer.json', '/'))->unique()->values()->all();
+        $present = array_filter(explode("\n", (string) instant_remote_process(
+            [RepositoryFiles::presentCommand($this->deployment_uuid, $this->workdir, $manifests)], $this->server, false
+        )));
+        foreach ($mounts as $mount) {
+            $manifest = ltrim($mount['path'].'/composer.json', '/');
+            if (! in_array($manifest, $present, true)) {
+                continue;
+            }
+            $read = fn (string $file) => json_decode((string) base64_decode((string) instant_remote_process(
+                [GitCheckout::readCommand($this->deployment_uuid, rtrim($this->workdir, '/').'/'.$file)], $this->server, false
+            )), true);
+            $composerJson = $read($manifest);
+            $lock = $read(ltrim($mount['path'].'/composer.lock', '/'));
+            $vendor = trim((string) data_get($composerJson, 'config.vendor-dir', 'vendor'), '/');
+            $autoload = rtrim($mount['target'], '/')."/{$vendor}/autoload.php";
+            foreach ($containers as $container) {
+                if ($container['service'] !== $mount['service'] || $container['state'] !== 'running') {
+                    continue;
+                }
+                // Only where PHP runs (a container that serves the files, like a web server, needs no dependencies).
+                $check = 'docker exec '.escapeshellarg($container['name']).' sh -c '.escapeshellarg(
+                    'for php in php php7 php8 php-fpm php-fpm7 php-fpm8 /usr/sbin/php-fpm* /usr/local/sbin/php-fpm*; do if command -v "$php" >/dev/null 2>&1 || [ -x "$php" ]; then echo runs-php; break; fi; done; '
+                    .'if [ -f "$1" ]; then echo installed; fi; if command -v composer >/dev/null 2>&1; then composer --version 2>/dev/null | head -n 1; fi'
+                ).' sh '.escapeshellarg($autoload);
+                $output = trim((string) instant_remote_process([$check], $this->server, false));
+                if (! str_contains($output, 'runs-php') || str_contains($output, 'installed')) {
+                    continue;
+                }
+                $output = trim(str_replace('runs-php', '', $output));
+                $version = $output === '' ? null : $output;
+                $this->application_deployment_queue->addLogEntry(ComposerDiagnosis::missingDependencies($mount['service'], $mount, $autoload, $version, is_array($lock) ? $lock : null), 'stderr');
+            }
+        }
     }
 
     /** The --env-file options of Docker Compose: the repository's .env, then the application's. */
