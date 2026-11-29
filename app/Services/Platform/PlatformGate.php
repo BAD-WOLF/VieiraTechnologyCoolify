@@ -209,7 +209,8 @@ class PlatformGate
 
     /**
      * A compose file that mounts directories of the project (".:/app", "./src:/app/src") only finds
-     * the files of the repository there when Coolify keeps them after the build.
+     * the files of the repository there when they are kept on the server after the build, which
+     * deployments do by themselves when the repository has those directories.
      *
      * @param  array<string, mixed>  $compose
      * @return array<int, string>
@@ -226,7 +227,7 @@ class PlatformGate
             foreach ((array) data_get($service, 'volumes', []) as $volume) {
                 $source = is_string($volume) ? (string) parseDockerVolumeString($volume)['source'] : (string) data_get($volume, 'source', '');
                 if (($source === $directory || str_starts_with($source, $directory.'/')) && in_array($source, $directories, true)) {
-                    $notices[] = "Service \"{$name}\" mounts a directory of the project: turn on \"Preserve Repository During Deployment\" so the files of your repository are there.";
+                    $notices[] = "Service \"{$name}\" mounts a directory of the project that is not kept on the server: its containers see it empty (deployments keep the repository there when it has that directory).";
 
                     continue 2;
                 }

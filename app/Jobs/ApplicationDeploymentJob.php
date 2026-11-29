@@ -20,6 +20,7 @@ use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
 use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
+use App\Services\Platform\RepositoryFiles;
 use App\Traits\EnvironmentVariableAnalyzer;
 use App\Traits\ExecuteRemoteCommand;
 use Carbon\Carbon;
@@ -178,6 +179,17 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     private ?string $coolify_variables = null;
 
     private bool $preserveRepository = false;
+
+    /** Docker Compose file the platform generates, relative to the base directory. */
+    private ?string $generated_compose = null;
+
+    /** Files of the repository (relative to the base directory) that the platform must not replace. */
+    private array $repository_files = [];
+
+    /** The start of the containers is next: the files of the repository go to the server now. */
+    private bool $start_with_repository_files = false;
+
+    private bool $repository_files_synced = false;
 
     private bool $dockerBuildkitSupported = false;
 
@@ -554,6 +566,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $this->prepare_builder_image();
         $this->check_git_if_build_needed();
         $this->clone_repository();
+        $this->load_compose_file_from_checkout();
+        $this->prepare_repository_files();
         if ($this->preserveRepository) {
             foreach ($this->application->fileStorages as $fileStorage) {
                 $path = $fileStorage->fs_path;
@@ -586,7 +600,6 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         $this->generate_build_env_variables();
 
-        $this->load_compose_file_from_checkout();
         if ($this->application->settings->is_raw_compose_deployment_enabled) {
             $this->application->oldRawParser();
             $yaml = $composeFile = $this->application->docker_compose_raw;
@@ -629,13 +642,25 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $composeFile = PlatformGate::harden($this->application, convertToArray($composeFile), (int) $this->application_deployment_queue->server_id, $this->pull_request_id);
             }
 
+            if ($this->env_filename === RepositoryFiles::ENV) {
+                $composeFile = RepositoryFiles::withApplicationEnvFile(convertToArray($composeFile), RepositoryFiles::directoryOf($this->docker_compose_location), '.env', RepositoryFiles::ENV);
+            }
+
             $yaml = Yaml::dump(convertToArray($composeFile), 10);
         }
         $this->docker_compose_base64 = base64_encode($yaml);
+        // Next to the Compose file of the repository (same relative paths), never over it; own
+        // build or start commands still find it where Coolify always put it.
         $this->execute_remote_command([
-            executeInDocker($this->deployment_uuid, "echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->workdir}{$this->docker_compose_location} > /dev/null"),
+            executeInDocker($this->deployment_uuid, "echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->workdir}{$this->generated_compose} > /dev/null"),
             'hidden' => true,
         ]);
+        if ($this->docker_compose_custom_build_command || $this->docker_compose_custom_start_command) {
+            $this->execute_remote_command([
+                executeInDocker($this->deployment_uuid, "echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->workdir}{$this->docker_compose_location} > /dev/null"),
+                'hidden' => true,
+            ]);
+        }
 
         // Modify Dockerfiles for ARGs and build secrets
         $this->modify_dockerfiles_for_compose($composeFile);
@@ -657,13 +682,11 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             if ($this->dockerBuildkitSupported) {
                 $command = "DOCKER_BUILDKIT=1 {$command}";
             }
-            if (filled($this->env_filename)) {
-                $command .= " --env-file {$this->workdir}/{$this->env_filename}";
-            }
+            $command .= $this->compose_env_files($this->workdir);
             if ($this->force_rebuild) {
-                $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->docker_compose_location} build --pull --no-cache";
+                $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->generated_compose} build --pull --no-cache";
             } else {
-                $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->docker_compose_location} build --pull";
+                $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->generated_compose} build --pull";
             }
 
             if (! $this->application->settings->use_build_secrets && $this->build_args instanceof \Illuminate\Support\Collection && $this->build_args->isNotEmpty()) {
@@ -701,6 +724,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         // Start compose file
         $server_workdir = $this->application->workdir();
+        $this->start_with_repository_files = true;
         if ($this->application->settings->is_raw_compose_deployment_enabled) {
             if ($this->docker_compose_custom_start_command) {
                 $this->write_deployment_configurations();
@@ -729,20 +753,16 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             } else {
                 $command = "{$this->coolify_variables} docker compose";
                 if ($this->preserveRepository) {
-                    if (filled($this->env_filename)) {
-                        $command .= " --env-file {$server_workdir}/{$this->env_filename}";
-                    }
-                    $command .= " --project-name {$this->application->uuid} --project-directory {$server_workdir} -f {$server_workdir}{$this->docker_compose_location} up -d";
+                    $command .= $this->compose_env_files($server_workdir);
+                    $command .= " --project-name {$this->application->uuid} --project-directory {$server_workdir} -f {$server_workdir}{$this->generated_compose} up -d";
                     $this->write_deployment_configurations();
 
                     $this->execute_remote_command(
                         ['command' => $command, 'hidden' => true],
                     );
                 } else {
-                    if (filled($this->env_filename)) {
-                        $command .= " --env-file {$this->workdir}/{$this->env_filename}";
-                    }
-                    $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->docker_compose_location} up -d";
+                    $command .= $this->compose_env_files($this->workdir);
+                    $command .= " --project-name {$this->application->uuid} --project-directory {$this->workdir} -f {$this->workdir}{$this->generated_compose} up -d";
                     $this->execute_remote_command(
                         [executeInDocker($this->deployment_uuid, $command), 'hidden' => true],
                     );
@@ -840,7 +860,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             if ($this->use_build_server) {
                 $this->server = $this->original_server;
             }
-            if (str($this->configuration_dir)->isNotEmpty()) {
+            if (str($this->configuration_dir)->isNotEmpty() && $this->generated_compose !== null && $this->pull_request_id === 0 && ! $this->use_build_server) {
+                $this->sync_repository_files();
+            } elseif (str($this->configuration_dir)->isNotEmpty()) {
                 $this->execute_remote_command(
                     [
                         "mkdir -p $this->configuration_dir",
@@ -875,17 +897,12 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $composeFileName = "$mainDir/".addPreviewDeploymentSuffix('docker-compose', $this->pull_request_id).'.yaml';
                 $this->docker_compose_location = '/'.addPreviewDeploymentSuffix('docker-compose', $this->pull_request_id).'.yaml';
             }
-            $this->execute_remote_command(
-                [
-                    "mkdir -p $mainDir",
-                ],
-                [
-                    "echo '{$this->docker_compose_base64}' | base64 -d | tee $composeFileName > /dev/null",
-                ],
-                [
-                    "echo '{$readme}' > $mainDir/README.md",
-                ]
-            );
+            // The repository's own docker-compose.yaml and README.md stay as they are.
+            $this->execute_remote_command(...array_values(array_filter([
+                ["mkdir -p $mainDir"],
+                $this->preserveRepository && in_array(basename($composeFileName), $this->repository_files, true) ? null : ["echo '{$this->docker_compose_base64}' | base64 -d | tee $composeFileName > /dev/null"],
+                $this->preserveRepository && in_array('README.md', $this->repository_files, true) ? null : ["echo '{$readme}' > $mainDir/README.md"],
+            ])));
             if ($this->use_build_server) {
                 $this->server = $this->build_server;
             }
@@ -1076,7 +1093,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             $envs->push($key.'='.$item);
         });
         if ($this->pull_request_id === 0) {
-            $this->env_filename = '.env';
+            $this->env_filename = in_array('.env', $this->repository_files, true) ? RepositoryFiles::ENV : '.env';
 
             // Generate SERVICE_ variables first for dockercompose
             if ($this->build_pack === 'dockercompose') {
@@ -1136,7 +1153,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $envs->push('HOST=0.0.0.0');
             }
         } else {
-            $this->env_filename = '.env';
+            $this->env_filename = in_array('.env', $this->repository_files, true) ? RepositoryFiles::ENV : '.env';
 
             // Generate SERVICE_ variables first for dockercompose preview
             if ($this->build_pack === 'dockercompose') {
@@ -1761,6 +1778,83 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 $this->application_deployment_queue->addLogEntry("Trusted the SSH host key of {$key['host']} on first use ({$key['type']} {$key['fingerprint']}). Deployments of this application refuse this host if its key changes.");
             }
         }
+    }
+
+    /**
+     * The files of the repository that its containers need: the repository is preserved on the
+     * server when a service mounts a path of it (relative bind mount), and the files the
+     * platform writes next to it never replace files of the repository.
+     */
+    private function prepare_repository_files(): void
+    {
+        $this->generated_compose = RepositoryFiles::generatedCompose($this->docker_compose_location, $this->pull_request_id);
+        $composeDirectory = RepositoryFiles::directoryOf($this->docker_compose_location);
+        $compose = Yaml::parse((string) $this->application->docker_compose_raw);
+        $mounts = RepositoryFiles::mounts(is_array($compose) ? $compose : [], $composeDirectory);
+        $reserved = [ltrim($this->generated_compose, '/'), RepositoryFiles::ENV, RepositoryFiles::MANIFEST];
+        $candidates = collect($mounts)->where('inside', true)->pluck('path')
+            ->merge(['.env', 'README.md', addPreviewDeploymentSuffix('docker-compose', $this->pull_request_id).'.yaml', ...$reserved])
+            ->map(fn (string $path) => $path === '' ? '.' : $path)->unique()->values()->all();
+        $present = array_values(array_filter(explode("\n", (string) instant_remote_process(
+            [RepositoryFiles::presentCommand($this->deployment_uuid, $this->workdir, $candidates)], $this->server
+        ))));
+        $this->repository_files = $present;
+
+        $clash = array_values(array_intersect($reserved, $present));
+        if ($clash !== []) {
+            throw new RuntimeException('The repository has '.implode(', ', $clash).', a name the platform reserves for the files it generates next to yours. Rename it to deploy.');
+        }
+
+        $needed = [];
+        foreach ($mounts as $mount) {
+            $path = $mount['path'] === '' ? '.' : $mount['path'];
+            if (! $mount['inside']) {
+                $this->application_deployment_queue->addLogEntry("Service {$mount['service']} mounts {$mount['source']}, outside the base directory: only the base directory of the repository is kept on the server.", 'stderr');
+            } elseif (! in_array($path, $present, true)) {
+                $this->application_deployment_queue->addLogEntry("Service {$mount['service']} mounts {$mount['source']} at {$mount['target']}, which is not in the repository at this commit: Docker creates it empty.");
+            } else {
+                $needed[] = "{$mount['service']} mounts {$mount['source']} at {$mount['target']}";
+            }
+        }
+        if ($needed !== [] && ! $this->preserveRepository) {
+            $this->application->settings->is_preserve_repository_enabled = true;
+            $this->application->settings->save();
+            $this->preserveRepository = true;
+            $this->application_deployment_queue->addLogEntry('Preserving the repository on the server (turned on for this application): '.implode('; ', $needed).', so these containers need the files of the commit there.');
+        }
+        if (in_array('.env', $present, true)) {
+            $this->application_deployment_queue->addLogEntry('The repository has its own .env: it stays as committed. The variables of the application go to '.RepositoryFiles::ENV.', which Docker Compose reads after it (its values win), also where a service loads .env.');
+        }
+    }
+
+    /**
+     * The files of the checkout on the server, at the start of the containers only (a failed
+     * deployment leaves the running containers with the files they had): the files of the
+     * previous deployment that this commit no longer has are removed, files the application
+     * wrote there are kept.
+     */
+    private function sync_repository_files(): void
+    {
+        if (! $this->start_with_repository_files || $this->repository_files_synced) {
+            return;
+        }
+        $helperImage = config('constants.coolify.helper_image').':'.instanceSettings()->helper_version;
+        $this->execute_remote_command(
+            ["mkdir -p $this->configuration_dir"],
+            [RepositoryFiles::syncCommand($this->deployment_uuid, $this->workdir, $this->configuration_dir, $helperImage)],
+        );
+        $this->repository_files_synced = true;
+    }
+
+    /** The --env-file options of Docker Compose: the repository's .env, then the application's. */
+    private function compose_env_files(string $directory): string
+    {
+        if (blank($this->env_filename)) {
+            return '';
+        }
+        $files = $this->env_filename === RepositoryFiles::ENV ? ['.env', RepositoryFiles::ENV] : [$this->env_filename];
+
+        return collect($files)->map(fn (string $file) => " --env-file {$directory}/{$file}")->implode('');
     }
 
     /** The Docker Compose file of the commit being deployed, from its checkout. */

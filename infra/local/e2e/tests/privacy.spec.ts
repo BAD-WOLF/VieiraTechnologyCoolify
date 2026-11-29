@@ -64,12 +64,16 @@ test('a customer sees, downloads and deletes the own data without paying', async
     await test.step('deletes the account, is told by e-mail and can no longer sign in', async () => {
         await page.locator('#deletePassword').fill(password);
         await page.locator('#deleteConfirmation').fill('EXCLUIR');
-        const confirmation = page.waitForEvent('dialog');
+        // With a listener, Playwright leaves the confirm() to it, and the click only returns once
+        // the dialog is answered: answer it in the listener.
+        let asked = '';
+        page.once('dialog', async (dialog) => {
+            asked = dialog.message();
+            await dialog.accept();
+        });
         await page.getByRole('button', { name: 'Excluir minha conta' }).click();
-        const dialog = await confirmation;
-        expect(dialog.message()).toContain('Excluir a sua conta');
-        await dialog.accept();
         await page.waitForURL(/\/login/);
+        expect(asked).toContain('Excluir a sua conta');
 
         const notice = await mailText(request, email, /exclu/i);
         expect(notice).toContain('Excluímos a sua conta');

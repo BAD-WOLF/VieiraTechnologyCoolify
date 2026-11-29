@@ -604,5 +604,5 @@ it('deploys a Docker Compose project as kept in its repository on the cheapest p
         ->and(PlatformGate::allocated($world['team']))->toBe(['cpus' => 0.5, 'memory_mb' => 1536, 'containers' => 4])
         ->and(collect($deployment->fresh()->logs ? json_decode($deployment->fresh()->logs, true) : [])->pluck('output')->implode("\n"))
         ->toContain('host ports (9000:9001) are not published on the platform')
-        ->toContain('Service "php-fpm" mounts a directory of the project: turn on "Preserve Repository During Deployment"');
+        ->toContain('Service "php-fpm" mounts a directory of the project that is not kept on the server');
 });
