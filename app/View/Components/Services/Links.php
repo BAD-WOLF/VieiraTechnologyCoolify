@@ -19,15 +19,15 @@ class Links extends Component
             $type = $application->serviceType();
             if ($type) {
                 $links = generateServiceSpecificFqdns($application);
-                $links = $links->map(function ($link) {
-                    return getFqdnWithoutPort($link);
+                $links = $links->map(function ($link) use ($service) {
+                    return \App\Services\Platform\PublicUrl::of($link, data_get($service, 'destination.server'));
                 });
                 $this->links = $this->links->merge($links);
             } else {
                 if ($application->fqdn) {
                     $fqdns = collect(str($application->fqdn)->explode(','));
-                    $fqdns->map(function ($fqdn) {
-                        $this->links->push(getFqdnWithoutPort($fqdn));
+                    $fqdns->map(function ($fqdn) use ($service) {
+                        $this->links->push(\App\Services\Platform\PublicUrl::of($fqdn, data_get($service, 'destination.server')));
                     });
                 }
                 if ($application->ports) {

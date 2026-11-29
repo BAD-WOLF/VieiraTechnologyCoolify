@@ -19,8 +19,8 @@
                 @foreach (collect(json_decode($this->application->docker_compose_domains)) as $fqdn)
                     @if (data_get($fqdn, 'domain'))
                         @foreach (explode(',', data_get($fqdn, 'domain')) as $domain)
-                            <a class="dropdown-item" target="_blank" href="{{ getFqdnWithoutPort($domain) }}">
-                                <x-external-link class="size-4" />{{ getFqdnWithoutPort($domain) }}
+                            <a class="dropdown-item" target="_blank" href="{{ \App\Services\Platform\PublicUrl::of($domain, data_get($application, 'destination.server')) }}">
+                                <x-external-link class="size-4" />{{ \App\Services\Platform\PublicUrl::of($domain, data_get($application, 'destination.server')) }}
                             </a>
                         @endforeach
                     @endif
@@ -28,8 +28,8 @@
             @endif
             @if (data_get($application, 'fqdn'))
                 @foreach (str(data_get($application, 'fqdn'))->explode(',') as $fqdn)
-                    <a class="dropdown-item" target="_blank" href="{{ getFqdnWithoutPort($fqdn) }}">
-                        <x-external-link class="size-4" />{{ getFqdnWithoutPort($fqdn) }}
+                    <a class="dropdown-item" target="_blank" href="{{ \App\Services\Platform\PublicUrl::of($fqdn, data_get($application, 'destination.server')) }}">
+                        <x-external-link class="size-4" />{{ \App\Services\Platform\PublicUrl::of($fqdn, data_get($application, 'destination.server')) }}
                     </a>
                 @endforeach
             @endif
@@ -39,10 +39,10 @@
                         @foreach (collect(json_decode($preview->docker_compose_domains)) as $fqdn)
                             @if (data_get($fqdn, 'domain'))
                                 @foreach (explode(',', data_get($fqdn, 'domain')) as $domain)
-                                    <a class="dropdown-item" target="_blank" href="{{ getFqdnWithoutPort($domain) }}">
+                                    <a class="dropdown-item" target="_blank" href="{{ \App\Services\Platform\PublicUrl::of($domain, data_get($application, 'destination.server')) }}">
                                         <x-external-link class="size-4" />PR{{ data_get($preview, 'pull_request_id') }}
                                         |
-                                        {{ getFqdnWithoutPort($domain) }}
+                                        {{ \App\Services\Platform\PublicUrl::of($domain, data_get($application, 'destination.server')) }}
                                     </a>
                                 @endforeach
                             @endif
@@ -52,7 +52,7 @@
                     @foreach (data_get($application, 'previews') as $preview)
                         @if (data_get($preview, 'fqdn'))
                             <a class="dropdown-item" target="_blank"
-                                href="{{ getFqdnWithoutPort(data_get($preview, 'fqdn')) }}">
+                                href="{{ \App\Services\Platform\PublicUrl::of(data_get($preview, 'fqdn'), data_get($application, 'destination.server')) }}">
                                 <x-external-link class="size-4" />
                                 PR{{ data_get($preview, 'pull_request_id') }} |
                                 {{ data_get($preview, 'fqdn') }}

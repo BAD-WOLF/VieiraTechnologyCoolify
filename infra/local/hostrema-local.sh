@@ -236,9 +236,11 @@ cmd_setup() {
     printf '%s\n' "$key" | compose exec -T hostrema-node sh -c 'umask 077; mkdir -p /root/.ssh; cat > /root/.ssh/authorized_keys'
 
     say "Configurando o Hostrema (owner, região local, nó, proxy e cliente demo)"
+    # The node publishes its proxy on these ports: the addresses of the applications carry them.
     compose exec -T hostrema php artisan platform:install --local --no-interaction \
         --email="$HOSTREMA_OWNER_EMAIL" --password="$HOSTREMA_OWNER_PASSWORD" --reset-password \
         --node-host=hostrema-node \
+        --apps-http-port="${HOSTREMA_APPS_HTTP_PORT:-80}" --apps-https-port="${HOSTREMA_APPS_HTTPS_PORT:-443}" \
         --demo --demo-email="$HOSTREMA_DEMO_EMAIL" --demo-password="$HOSTREMA_DEMO_PASSWORD"
 }
 
@@ -384,6 +386,15 @@ apps_answer_404() {
     [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H 'Host: verificacao.localhost' "http://127.0.0.1:${HOSTREMA_APPS_HTTP_PORT:-80}/")" = 404 ]
 }
 
+# The ports the platform puts in the addresses of the applications of the local node.
+node_ports() {
+    compose exec -T hostrema php artisan platform:node-ports local-node --show 2>/dev/null | tr -d '\r' | grep -E '^http=' | tail -n 1
+}
+
+node_ports_match() {
+    [ "$(node_ports)" = "http=${HOSTREMA_APPS_HTTP_PORT:-80} https=${HOSTREMA_APPS_HTTPS_PORT:-443}" ]
+}
+
 cmd_doctor() {
     local problems=0
     say "Diagnóstico do ambiente local"
@@ -413,6 +424,10 @@ cmd_doctor() {
     local apps_port=""
     [ "${HOSTREMA_APPS_HTTP_PORT:-80}" = 80 ] || apps_port=":${HOSTREMA_APPS_HTTP_PORT}"
     check "aplicações em http://<nome>.localhost${apps_port}" apps_answer_404 || problems=$((problems + 1))
+    check "endereços das aplicações com as portas publicadas (${HOSTREMA_APPS_HTTP_PORT:-80} e ${HOSTREMA_APPS_HTTPS_PORT:-443})" node_ports_match || {
+        problems=$((problems + 1))
+        printf '        o nó tem outras portas (%s): rode ./hostrema-local.sh setup\n' "$(node_ports)"
+    }
     if [ "$problems" -eq 0 ]; then
         say "Tudo certo."
     else
@@ -450,7 +465,9 @@ cmd_up() {
     if apps_answer_404; then
         open_dashboard "http://localhost:${HOSTREMA_PORT:-8000}"
     else
-        warn "as aplicações ainda não respondem em http://<nome>.localhost; rode ./hostrema-local.sh doctor"
+        local apps_port=''
+        [ "${HOSTREMA_APPS_HTTP_PORT:-80}" = 80 ] || apps_port=":${HOSTREMA_APPS_HTTP_PORT}"
+        warn "as aplicações ainda não respondem em http://<nome>.localhost${apps_port}; rode ./hostrema-local.sh doctor"
     fi
 }
 

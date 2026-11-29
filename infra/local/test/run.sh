@@ -65,6 +65,10 @@ version) [ -f "\$M/no-compose" ] && exit 1; echo "Docker Compose version v2.30.0
 "exec -T hostrema php artisan platform:install --node-public-key") [ -f "\$M/no-key" ] || printf 'Chave do nó local:\r\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAlocal hostrema\r\n' ;;
 "exec -T hostrema-node sh -c "*) cat >"\$M/authorized_keys" ;;
 "exec -T hostrema php artisan platform:install --local"*) echo "\$*" >"\$M/install" ;;
+"exec -T hostrema php artisan platform:node-ports local-node --show")
+    http=\$(grep -oE -- '--apps-http-port=[0-9]+' "\$M/install" 2>/dev/null | cut -d= -f2)
+    https=\$(grep -oE -- '--apps-https-port=[0-9]+' "\$M/install" 2>/dev/null | cut -d= -f2)
+    echo "http=\${http:-80} https=\${https:-443}" ;;
 "exec -T hostrema-node docker ps --filter name=coolify-proxy"*) [ -f "\$M/proxy-down" ] || echo "Up 5 minutes" ;;
 "logs --tail=80 "*) echo "hostrema-1  | Waiting for the database..." ;;
 "down -v --remove-orphans") rm -f "\$M/running"; touch "\$M/wiped" ;;
@@ -182,7 +186,7 @@ scenario_up() {
     check "espera as filas do painel" contains "$SIM/calls.log" 'compose exec -T hostrema php artisan horizon:status'
     check "espera o Docker do nó" contains "$SIM/calls.log" 'compose exec -T hostrema-node docker info'
     check "autoriza a chave do painel no nó (sem \\r)" equals "$(cat "$M/authorized_keys")" 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAlocal hostrema'
-    check "prepara owner, nó e cliente demo" contains "$M/install" "--email=owner@hostrema.local --password=$(env_value HOSTREMA_OWNER_PASSWORD) --reset-password --node-host=hostrema-node --demo"
+    check "prepara owner, nó e cliente demo" contains "$M/install" "--email=owner@hostrema.local --password=$(env_value HOSTREMA_OWNER_PASSWORD) --reset-password --node-host=hostrema-node --apps-http-port=80 --apps-https-port=443 --demo"
     check "mostra o painel" contains "$T_LOG" 'http://localhost:8000'
     check "mostra o owner com a senha" contains "$T_LOG" "owner@hostrema.local / $(env_value HOSTREMA_OWNER_PASSWORD)"
     check "mostra as aplicações sem porta" contains "$T_LOG" 'http://<nome>.localhost (Chrome'
@@ -211,8 +215,15 @@ scenario_portas() {
     check "sobe de novo com a porta nova" contains "$M/env-at-up" "HOSTREMA_APPS_HTTP_PORT=$apps"
     check "avisa qual porta mudou" contains "$T_LOG" "a porta 80 da sua máquina já está em uso; o Hostrema passa a usar a $apps (HOSTREMA_APPS_HTTP_PORT no .env)"
     check "endereço das aplicações com a porta" contains "$T_LOG" "http://<nome>.localhost:$apps"
+    check "instala o nó com a porta nova (endereços das aplicações)" contains "$M/install" "--apps-http-port=$apps --apps-https-port=443"
     check "doctor confere a porta nova" run doctor
     check "doctor mostra a porta nova" contains "$T_LOG" "http://<nome>.localhost:$apps"
+    check "doctor confere as portas dos endereços" contains "$T_LOG" "endereços das aplicações com as portas publicadas ($apps e 443)"
+
+    section "Nó com portas antigas (setup não rodou depois da troca)"
+    sed -i.bak "s/--apps-http-port=$apps/--apps-http-port=80/" "$M/install"
+    check "doctor falha" not run doctor
+    check "doctor diz o que fazer" contains "$T_LOG" "o nó tem outras portas (http=80 https=443): rode ./hostrema-local.sh setup"
 
     section "Porta do painel ocupada (Docker Desktop) e a seguinte já usada pelo Hostrema"
     sandbox portas-painel

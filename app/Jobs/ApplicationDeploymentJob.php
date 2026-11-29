@@ -22,6 +22,7 @@ use App\Services\Platform\ComposerDiagnosis;
 use App\Services\Platform\ComposeStart;
 use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
+use App\Services\Platform\PublicUrl;
 use App\Services\Platform\RepositoryFiles;
 use App\Services\Platform\ServiceProtocols;
 use App\Traits\EnvironmentVariableAnalyzer;
@@ -1686,7 +1687,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         if (isset($fqdn)) {
             $url = Url::fromString($fqdn);
             $fqdn = $url->getHost();
-            $url = $url->withHost($fqdn)->withPort(null)->__toString();
+            // Where browsers reach it: the port of the proxy of the server, not the one of the container.
+            $url = $url->withHost($fqdn)->withPort(PublicUrl::port($url->getScheme(), $this->application->destination?->server))->__toString();
             if ((int) $this->application->compose_parsing_version >= 3) {
                 $this->coolify_variables .= "COOLIFY_URL={$url} ";
                 $this->coolify_variables .= "COOLIFY_FQDN={$fqdn} ";
@@ -2272,6 +2274,13 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
             add_coolify_default_environment_variables($this->application, $coolify_envs, $this->application->environment_variables);
 
+        }
+
+        // A server whose proxy is not on 80 and 443: COOLIFY_URL says where browsers reach it.
+        $server = $this->application->destination?->server;
+        if ($coolify_envs->has('COOLIFY_URL') && (PublicUrl::port('http', $server) !== null || PublicUrl::port('https', $server) !== null)
+            && str_contains((string) $coolify_envs->get('COOLIFY_URL'), '://')) {
+            $coolify_envs->put('COOLIFY_URL', PublicUrl::list((string) $coolify_envs->get('COOLIFY_URL'), $server));
         }
 
         return $coolify_envs;

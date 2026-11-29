@@ -69,6 +69,8 @@ class PlatformInstall extends Command
         {--without-gvisor : Do not run the customers in gVisor (only when the nodes do not have it)}
         {--local : Local test environment (infra/local): local node, manual payments, Mailpit}
         {--node-host=hostrema-node : SSH host of the local node}
+        {--apps-http-port=80 : where browsers reach the HTTP proxy of the local node}
+        {--apps-https-port=443 : where browsers reach the HTTPS proxy of the local node}
         {--node-port=22 : SSH port of the local node}
         {--node-public-key : Only print the public SSH key of the local node (created when missing)}
         {--skip-node : Do not register the local node}
@@ -294,7 +296,15 @@ class PlatformInstall extends Command
             $server->proxy->set('type', ProxyTypes::TRAEFIK->value);
             $server->save();
         }
-        $server->forceFill(['platform_region_id' => $region->id, 'platform_dedicated_team_id' => null])->save();
+        $httpPort = (int) $this->option('apps-http-port');
+        $httpsPort = (int) $this->option('apps-https-port');
+        $server->forceFill([
+            'platform_region_id' => $region->id, 'platform_dedicated_team_id' => null,
+            // Domains stay without a port (in Coolify, that is the port of the container); the
+            // addresses given to browsers and applications carry these.
+            'public_http_port' => $httpPort > 0 && $httpPort !== 80 ? $httpPort : null,
+            'public_https_port' => $httpsPort > 0 && $httpsPort !== 443 ? $httpsPort : null,
+        ])->save();
         $server->settings->forceFill(['wildcard_domain' => 'http://localhost', 'is_build_server' => false])->save();
 
         $this->line("Connecting to the local node {$host}...");
