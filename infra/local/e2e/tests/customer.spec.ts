@@ -1,5 +1,5 @@
 import { BrowserContext, Page, expect, test } from '@playwright/test';
-import { expectBranded, screenshot, verificationLink } from './support';
+import { acceptSignUpTerms, expectBranded, screenshot, verificationLink } from './support';
 
 /**
  * A new customer, from the sign-up to applications running at http://<name>.localhost. The second
@@ -31,6 +31,7 @@ test('a customer signs up, confirms the e-mail and pays with only name and CPF',
         await page.locator('#email').fill(email);
         await page.locator('#password').fill(password);
         await page.locator('#password_confirmation').fill(password);
+        await acceptSignUpTerms(page);
         await page.getByRole('button', { name: 'Register' }).click();
         await page.waitForURL(/\/verify/);
 

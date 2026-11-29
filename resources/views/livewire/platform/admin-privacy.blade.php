@@ -72,10 +72,11 @@
             {{ __('Closes the teams only this user is in (applications, databases and services are removed from the nodes and open invoices cancelled), keeps what the law requires and e-mails the user.') }}
         </div>
         @if ($canEdit)
-            <form wire:submit="deleteAccount" class="flex flex-wrap items-end gap-2">
+            {{-- Livewire asks the confirmation of the element with the action: the form. --}}
+            <form wire:submit="deleteAccount" wire:confirm="{{ __('Delete this account and everything only it has? It can not be undone.') }}" class="flex flex-wrap items-end gap-2">
                 <x-forms.input id="deleteEmail" type="email" label="{{ __('E-mail of the account') }}" required />
                 <x-forms.input id="deleteReason" label="{{ __('Reason') }}" required placeholder="{{ __('Request of the user, violation of the terms...') }}" />
-                <x-forms.button isError type="submit" wire:confirm="{{ __('Delete this account and everything only it has? It can not be undone.') }}">{{ __('Delete account') }}</x-forms.button>
+                <x-forms.button isError type="submit">{{ __('Delete account') }}</x-forms.button>
             </form>
         @endif
         @if ($deletions->isNotEmpty())
@@ -195,9 +196,9 @@
             {{ __('After changing the privacy settings, publish a version: every user is told what changed and accepts it on the next visit (art. 8º, § 6º).') }}
         </div>
         @if ($canEdit)
-            <form wire:submit="publishPolicy" class="flex flex-col gap-2 max-w-2xl">
+            <form wire:submit="publishPolicy" wire:confirm="{{ __('Publish a new version and ask every user to accept it?') }}" class="flex flex-col gap-2 max-w-2xl">
                 <x-forms.textarea id="policyChanges" label="{{ __('What changed') }}" rows="3" required />
-                <div><x-forms.button type="submit" wire:confirm="{{ __('Publish a new version and ask every user to accept it?') }}">{{ __('Publish version :version', ['version' => $version + 1]) }}</x-forms.button></div>
+                <div><x-forms.button type="submit">{{ __('Publish version :version', ['version' => $version + 1]) }}</x-forms.button></div>
             </form>
         @endif
     </section>

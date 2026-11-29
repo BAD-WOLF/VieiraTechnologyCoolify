@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { expectBranded, screenshot, verificationLink } from './support';
+import { acceptSignUpTerms, expectBranded, screenshot, verificationLink } from './support';
 
 /**
  * A customer on the cheapest plan brings a Docker Compose project as it is in its repository
@@ -51,6 +51,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await page.locator('#email').fill(email);
             await page.locator('#password').fill(password);
             await page.locator('#password_confirmation').fill(password);
+            await acceptSignUpTerms(page);
             await page.getByRole('button', { name: 'Register' }).click();
             await page.waitForURL(/\/verify/);
             await page.goto(await verificationLink(request, email));

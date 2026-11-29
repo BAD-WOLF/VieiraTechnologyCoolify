@@ -15,7 +15,7 @@ test('the owner opens every tab of the operator console', async ({ page }) => {
     await page.locator('input[name="password"]').press('Enter');
     await page.waitForURL((url) => !url.pathname.startsWith('/login'));
 
-    for (const tab of ['tenants', 'plans', 'billing', 'nodes', 'settings', 'audit']) {
+    for (const tab of ['tenants', 'plans', 'billing', 'nodes', 'settings', 'privacy', 'audit']) {
         const response = await page.goto(`/admin/platform?tab=${tab}`);
         expect(response?.status(), `tab ${tab}`).toBe(200);
         await expect(page.getByRole('heading', { name: 'Plataforma', exact: true })).toBeVisible();
@@ -28,6 +28,11 @@ test('the owner opens every tab of the operator console', async ({ page }) => {
     await page.getByRole('button', { name: 'Editar' }).first().click();
     await expect(page.getByText('Limites', { exact: true }).first()).toBeVisible();
     await page.getByRole('button', { name: 'Cancelar' }).first().click();
+
+    // LGPD: requests of the data subjects, deletions, incidents and the record of the processing.
+    await page.goto('/admin/platform?tab=privacy');
+    await expect(page.getByText('Solicitações dos titulares', { exact: true })).toBeVisible();
+    await expect(page.getByText('Registro das operações de tratamento', { exact: true })).toBeVisible();
 
     await page.goto('/admin/platform?tab=billing');
     await expect(page.getByText('Client ID', { exact: true })).toBeVisible();

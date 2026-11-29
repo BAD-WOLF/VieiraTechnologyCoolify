@@ -118,11 +118,11 @@
                     <div class="text-sm text-warning">{{ $blocker }}</div>
                 @endforeach
             @else
-                <form wire:submit="deleteAccount" class="flex flex-col gap-2 max-w-md">
+                <form wire:submit="deleteAccount" wire:confirm="{{ __('Delete your account and everything in it now?') }}" class="flex flex-col gap-2 max-w-md">
                     <x-forms.input id="deletePassword" type="password" label="{{ __('Your password') }}" required />
                     <x-forms.input id="deleteConfirmation" label="{{ __('Type :word to confirm', ['word' => __('DELETE')]) }}" required />
                     <div>
-                        <x-forms.button isError type="submit" wire:confirm="{{ __('Delete your account and everything in it now?') }}">{{ __('Delete my account') }}</x-forms.button>
+                        <x-forms.button isError type="submit">{{ __('Delete my account') }}</x-forms.button>
                     </div>
                 </form>
             @endif

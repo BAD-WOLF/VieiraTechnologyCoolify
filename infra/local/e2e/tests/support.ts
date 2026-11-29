@@ -54,6 +54,37 @@ function findLink(text: string): string | null {
 }
 
 /**
+ * What the sign-up asks to accept (LGPD): the privacy policy and the terms of use, and the age.
+ * The box for promotions starts unticked and stays so.
+ */
+export async function acceptSignUpTerms(page: Page): Promise<void> {
+    await expect(page.locator('input[name="marketing"]')).not.toBeChecked();
+    await page.locator('input[name="accept_policy"]').check();
+    await page.locator('input[name="adult"]').check();
+}
+
+/**
+ * Text of the first e-mail to the address whose subject matches, read from Mailpit.
+ */
+export async function mailText(request: APIRequestContext, email: string, subject: RegExp): Promise<string> {
+    const mailpit = process.env.MAILPIT_URL ?? 'http://localhost:8025';
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+        const search = await request.get(`${mailpit}/api/v1/search?query=${encodeURIComponent(`to:"${email}"`)}`);
+        if (search.ok()) {
+            const { messages = [] } = (await search.json()) as { messages?: Array<{ ID: string; Subject: string }> };
+            const message = messages.find((item) => subject.test(item.Subject));
+            if (message) {
+                const body = await (await request.get(`${mailpit}/api/v1/message/${message.ID}`)).json() as { Text?: string; HTML?: string };
+                return body.Text || body.HTML || '';
+            }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    throw new Error(`No e-mail matching ${subject} arrived for ${email}`);
+}
+
+/**
  * A page of the dashboard opened without errors and without the Coolify name.
  */
 export async function expectBranded(page: Page): Promise<void> {
