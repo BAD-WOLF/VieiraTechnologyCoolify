@@ -84,10 +84,9 @@ jobs:
       - name: Platform tests
         run: vendor/bin/pest --compact tests/Feature/Platform
 
-      # Three upstream tests (PrivateKeyStorageTest x2, ConvertingGitUrlsTest) also fail without the platform.
-      - name: Full test suite (informational)
+      # Also the tests of Coolify itself: a change of the fork must not break them.
+      - name: Full test suite
         run: vendor/bin/pest --compact
-        continue-on-error: true
 
   upstream:
     name: Upstream files touched

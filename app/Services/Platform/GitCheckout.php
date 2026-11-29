@@ -29,10 +29,18 @@ final class GitCheckout
     /** Where the script, its settings and the credentials are, inside the container. */
     public const DIR = '/root/.hostrema-git';
 
-    /** The Ed25519 host keys the providers publish (fingerprints in GitCheckoutSettingsTest). */
+    /**
+     * The Ed25519 host keys the providers publish (fingerprints in GitCheckoutSettingsTest), also
+     * for the other names they serve Git over SSH with the same keys: ssh.github.com on port 443
+     * (GitHub docs, using SSH over the HTTPS port), ssh.bitbucket.org and altssh.bitbucket.org on
+     * port 443 (Atlassian: the keys of bitbucket.org under these names).
+     */
     public const PINNED_KNOWN_HOSTS = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+        ."[ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
         ."gitlab.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf\n"
-        ."bitbucket.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO\n";
+        ."bitbucket.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO\n"
+        ."ssh.bitbucket.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO\n"
+        ."[altssh.bitbucket.org]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIazEu89wgQZ4bqs3d63QSMzYVa0MuJ2e2gKTKqu+UUO\n";
 
     private const KEY_TYPES = 'ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com';
 
@@ -273,6 +281,28 @@ final class GitCheckout
     public function trusted(): array
     {
         return array_values(self::entries((string) $this->application->git_known_hosts));
+    }
+
+    /**
+     * The hosts of $knownHosts whose keys are pinned (the published keys of the providers):
+     * nothing else may be trusted for them.
+     *
+     * @return list<string>
+     */
+    public static function pinnedHostsIn(string $knownHosts): array
+    {
+        $pinned = array_column(self::entries(self::PINNED_KNOWN_HOSTS), 'host');
+        $hosts = [];
+        foreach (self::entries($knownHosts) as $entry) {
+            foreach (explode(',', $entry['host']) as $host) {
+                $name = preg_replace('/^\[(.*)\]:\d+$/', '$1', $host);
+                if (in_array($name, $pinned, true)) {
+                    $hosts[] = $host;
+                }
+            }
+        }
+
+        return array_values(array_unique($hosts));
     }
 
     /** Forgets every host key the application trusted on first use. */

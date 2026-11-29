@@ -65,6 +65,11 @@
                                                 Domain</x-forms.button>
                                         @endcan
                                     </div>
+                                    <x-forms.input
+                                        helper="Leave it empty: the proxy keeps the Host the browser sends. Set it when the web server of this service only answers a fixed name (for example localhost) and the domain cannot be added to its configuration: the proxy sends this name instead, and the application still gets the domain in X-Forwarded-Host. An application that builds its links from the Host sees this name."
+                                        label="Host sent to {{ $serviceName }} (optional)" placeholder="localhost"
+                                        id="parsedServiceDomains.{{ str($serviceName)->replace('-', '_')->replace('.', '_') }}.upstream_host"
+                                        x-bind:disabled="shouldDisable()"></x-forms.input>
                                 @endif
                             @endforeach
                         @endif

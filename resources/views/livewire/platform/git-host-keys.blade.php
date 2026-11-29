@@ -11,6 +11,16 @@
     @empty
         <div class="text-sm">No host trusted yet.</div>
     @endforelse
+    @can('update', $application)
+        <form wire:submit="trust" class="flex flex-col gap-2">
+            <x-forms.textarea canGate="update" :canResource="$application" id="knownHosts" rows="3"
+                label="Trust host keys before the first connection (optional)"
+                helper="Paste the lines of known_hosts of your Git host (ssh-keyscan your-git-host prints them), checked with whoever runs it. Without them, the key the host presents on the first deployment is trusted." />
+            <div>
+                <x-forms.button canGate="update" :canResource="$application" type="submit">Trust these keys</x-forms.button>
+            </div>
+        </form>
+    @endcan
     @if ($keys !== [])
         <div>
             <x-forms.button canGate="update" :canResource="$application" wire:click="forget"

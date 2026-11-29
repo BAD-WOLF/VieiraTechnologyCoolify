@@ -44,6 +44,7 @@ use App\Services\Platform\PlatformBranding;
 use App\Services\Platform\PlatformConfig;
 use App\Services\Platform\PlatformEvents;
 use App\Services\Platform\PlatformGate;
+use App\Services\Platform\RepositoryFiles;
 use App\Services\Platform\ServiceTemplates;
 use App\Services\Platform\TenantInputGuard;
 use App\Services\Platform\TenantLimits;
@@ -62,6 +63,7 @@ use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Route;
@@ -140,7 +142,35 @@ class PlatformServiceProvider extends ServiceProvider
         $this->registerServerGuards();
         $this->registerAuditTrail();
         $this->registerKeyFileSync();
+        $this->registerPreviewCleanup();
         PlatformEvents::register();
+    }
+
+    /**
+     * A preview of a Docker Compose application keeps its own copy of the repository, its Docker
+     * Compose files and its environment file on the server (RepositoryFiles::serverDirectory),
+     * and the paths the parser mounts for it inside the directory of the application: they go
+     * with the preview, as its volumes do (also on a self-hosted instance).
+     */
+    private function registerPreviewCleanup(): void
+    {
+        ApplicationPreview::forceDeleted(function (ApplicationPreview $preview): void {
+            $application = Application::query()->find($preview->application_id);
+            $server = data_get($application, 'destination.server');
+            if (! $application || ! $server instanceof Server) {
+                return;
+            }
+            $leftovers = RepositoryFiles::previewLeftovers($application, (int) $preview->pull_request_id, json_decode((string) $preview->server_paths, true) ?: []);
+            $commands = RepositoryFiles::removeCommands($application->workdir(), $leftovers, config('constants.coolify.helper_image').':'.instanceSettings()->helper_version);
+            if ($commands === []) {
+                return;
+            }
+            try {
+                instant_remote_process($commands, $server, false);
+            } catch (\Throwable $e) {
+                Log::warning("The files of preview #{$preview->pull_request_id} of application {$application->uuid} stay on server {$server->name}: {$e->getMessage()}");
+            }
+        });
     }
 
     /**

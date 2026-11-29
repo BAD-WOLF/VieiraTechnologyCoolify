@@ -2,6 +2,10 @@
 
 namespace App\Services\Platform;
 
+use App\Models\Application;
+use Symfony\Component\Yaml\Exception\ParseException;
+use Symfony\Component\Yaml\Yaml;
+
 /**
  * The files of the repository of a Docker Compose application, as its containers see them:
  * which bind mounts need them on the server (so the repository is preserved there), where the
@@ -20,8 +24,10 @@ final class RepositoryFiles
     public const MANIFEST = '.hostrema-files';
 
     /**
-     * Bind mounts of paths of the repository (relative sources, which Docker Compose resolves
-     * from the directory of the Compose file). Named volumes, absolute and home paths are not.
+     * Bind mounts of paths of the repository (relative sources). Docker Compose resolves them from
+     * the project directory, which deployments set to the base directory (--project-directory),
+     * as the parser of Coolify does; $composeDirectory is for a project directory elsewhere.
+     * Named volumes, absolute and home paths are not mounts of the repository.
      * "path" is relative to the base directory ('' is the base directory itself); "inside" is
      * false for a path above it.
      *
@@ -105,6 +111,156 @@ final class RepositoryFiles
         $inner = 'set -o pipefail; tar -C '.escapeshellarg($workdir).' -cf - . | docker run --rm -i --network none'
             .' -v '.escapeshellarg($directory.':/repo').' --entrypoint bash '.escapeshellarg($image)
             .' -c "$(cat '.GitCheckout::DIR.'/sync-repository.sh)" sync-repository /repo';
+
+        return 'docker exec '.escapeshellarg($helper).' bash -c '.escapeshellarg($inner);
+    }
+
+    /** Where a preview mounts a path of the repository, as the parser writes it (-pr-N added). */
+    public static function previewTarget(string $source, string $directory, int $pullRequestId): string
+    {
+        return addPreviewDeploymentSuffix(replaceLocalSource(str($source), str($directory))->value(), $pullRequestId);
+    }
+
+    /**
+     * Where a deployment keeps its files on the server. A preview of a Docker Compose application
+     * has a directory of its own, the one the parser mounts for "." (-pr-N added): its copy of the
+     * repository, its Docker Compose files and its environment file never replace those of the
+     * main deployment.
+     */
+    public static function serverDirectory(Application $application, int $pullRequestId = 0): string
+    {
+        $directory = $application->workdir();
+        if ($pullRequestId === 0 || $application->build_pack !== 'dockercompose' || $application->settings?->is_raw_compose_deployment_enabled) {
+            return $directory;
+        }
+
+        return addPreviewDeploymentSuffix($directory, $pullRequestId);
+    }
+
+    /**
+     * The copies a preview needs besides its own directory: the parser mounts each other path of
+     * the repository at <directory>/<path>-pr-N, next to the files of the main deployment.
+     *
+     * @param  list<array{source: string, path: string}>  $mounts  mounts inside the base directory
+     * @return array<string, string> target on the server => its path in the checkout, relative to the base directory
+     */
+    public static function previewCopies(array $mounts, string $directory, int $pullRequestId): array
+    {
+        $own = addPreviewDeploymentSuffix($directory, $pullRequestId);
+        $copies = [];
+        foreach ($mounts as $mount) {
+            $target = self::previewTarget($mount['source'], $directory, $pullRequestId);
+            if ($target !== $own && ! array_key_exists($target, $copies)) {
+                $copies[$target] = $mount['path'];
+            }
+        }
+
+        return $copies;
+    }
+
+    /**
+     * The bind sources of the parsed Docker Compose file of a preview that are its own inside the
+     * directory of the application ($directory/...-pr-N): what to remove with it.
+     *
+     * @return list<string>
+     */
+    public static function previewSources(array $compose, string $directory, int $pullRequestId): array
+    {
+        $suffix = '-pr-'.$pullRequestId;
+        $sources = [];
+        foreach ((array) ($compose['services'] ?? []) as $definition) {
+            foreach ((array) data_get($definition, 'volumes', []) as $volume) {
+                [$source] = self::bind($volume);
+                if (is_string($source) && str_starts_with($source, $directory.'/') && str_ends_with($source, $suffix)) {
+                    $sources[] = $source;
+                }
+            }
+        }
+
+        return array_values(array_unique($sources));
+    }
+
+    /**
+     * What a preview of $application leaves on the server, to remove with it: its own directory
+     * and, inside the directory of the application, the paths the parser mounted for it (-pr-N
+     * added) and its Docker Compose files. Never a path the main deployment mounts.
+     *
+     * @param  list<string>  $recorded  bind sources its deployments recorded (previewSources)
+     * @return array{directory: ?string, paths: list<string>} paths relative to the directory of the application
+     */
+    public static function previewLeftovers(Application $application, int $pullRequestId, array $recorded = []): array
+    {
+        if ($pullRequestId === 0 || $application->build_pack !== 'dockercompose') {
+            return ['directory' => null, 'paths' => []];
+        }
+        $directory = $application->workdir();
+        $suffix = '-pr-'.$pullRequestId;
+        try {
+            $compose = Yaml::parse((string) $application->docker_compose_raw);
+        } catch (ParseException) {
+            $compose = null;
+        }
+        $mounts = array_values(array_filter(self::mounts(is_array($compose) ? $compose : []), fn (array $mount) => $mount['inside']));
+        // What the main deployment mounts, relative to the directory of the application.
+        $main = array_column($mounts, 'path');
+        $candidates = [
+            ...$recorded,
+            // Deployments made before they were recorded.
+            ...array_map(fn (array $mount) => self::previewTarget($mount['source'], $directory, $pullRequestId), $mounts),
+            $directory.'/'.addPreviewDeploymentSuffix('docker-compose', $pullRequestId).'.yaml',
+            $directory.self::generatedCompose((string) $application->docker_compose_location, $pullRequestId),
+        ];
+        $paths = [];
+        foreach ($candidates as $path) {
+            if (! is_string($path) || ! str_starts_with($path, $directory.'/')) {
+                continue;
+            }
+            $relative = self::normalize(substr($path, strlen($directory) + 1));
+            if ($relative === null || $relative === '' || in_array($relative, $main, true)
+                || (! str_ends_with($relative, $suffix) && ! str_ends_with($relative, $suffix.'.yaml'))) {
+                continue;
+            }
+            $paths[] = $relative;
+        }
+
+        return ['directory' => addPreviewDeploymentSuffix($directory, $pullRequestId), 'paths' => array_values(array_unique($paths))];
+    }
+
+    /**
+     * Commands (run on the server) that remove what previewLeftovers() found: the directory of the
+     * preview, then the paths inside the directory of the application from a throwaway container
+     * that mounts only that directory, so a link the containers of the application made there
+     * never points the removal elsewhere.
+     *
+     * @param  array{directory: ?string, paths: list<string>}  $leftovers
+     * @return list<string>
+     */
+    public static function removeCommands(string $directory, array $leftovers, string $image): array
+    {
+        $commands = [];
+        if ($leftovers['directory'] !== null) {
+            $commands[] = 'rm -rf -- '.escapeshellarg($leftovers['directory']);
+        }
+        if ($leftovers['paths'] !== []) {
+            $commands[] = 'test -d '.escapeshellarg($directory).' && docker run --rm --network none -v '.escapeshellarg($directory.':/repo')
+                .' --entrypoint rm '.escapeshellarg($image).' -rf -- '.implode(' ', array_map(fn (string $path) => escapeshellarg('/repo/'.$path), $leftovers['paths']));
+        }
+
+        return $commands;
+    }
+
+    /**
+     * Command (run on the server) that copies one mounted path of the checkout of $helper
+     * (directory or file) to $target, from a throwaway container that mounts only the place it
+     * goes to: what a preview deployment mounts (the parser adds -pr-N to each path).
+     */
+    public static function mountCopyCommand(string $helper, string $from, string $target, string $image): string
+    {
+        $run = 'docker run --rm -i --network none';
+        $script = '"$(cat '.GitCheckout::DIR.'/sync-repository.sh)" sync-repository';
+        $inner = 'set -o pipefail; if [ -d '.escapeshellarg($from).' ]; then '
+            .'tar -C '.escapeshellarg($from).' -cf - . | '.$run.' -v '.escapeshellarg($target.':/repo').' --entrypoint bash '.escapeshellarg($image)." -c {$script} /repo; "
+            .'else '.$run.' -v '.escapeshellarg(dirname($target).':/repo').' --entrypoint bash '.escapeshellarg($image)." -c {$script} --file ".escapeshellarg(basename($target)).' /repo < '.escapeshellarg($from).'; fi';
 
         return 'docker exec '.escapeshellarg($helper).' bash -c '.escapeshellarg($inner);
     }

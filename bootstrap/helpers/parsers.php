@@ -1369,7 +1369,7 @@ function serviceParser(Service $resource): Collection
                         'resourceable_type' => get_class($resource),
                         'resourceable_id' => $resource->id,
                     ], [
-                        'value' => $url,
+                        'value' => $url && str($key)->startsWith('SERVICE_URL_') ? \App\Services\Platform\PublicUrl::list($url, $server) : $url,
                         'is_preview' => false,
                     ]);
                 }
@@ -1388,7 +1388,7 @@ function serviceParser(Service $resource): Collection
                         'resourceable_type' => get_class($resource),
                         'resourceable_id' => $resource->id,
                     ], [
-                        'value' => $url,
+                        'value' => $url && str($key)->startsWith('SERVICE_URL_') ? \App\Services\Platform\PublicUrl::list($url, $server) : $url,
                         'is_preview' => false,
                     ]);
                 }
@@ -1436,7 +1436,7 @@ function serviceParser(Service $resource): Collection
                         'resourceable_type' => get_class($resource),
                         'resourceable_id' => $resource->id,
                     ], [
-                        'value' => $url,
+                        'value' => $url && str($key)->startsWith('SERVICE_URL_') ? \App\Services\Platform\PublicUrl::list($url, $server) : $url,
                         'is_preview' => false,
                     ]);
 

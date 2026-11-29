@@ -9,6 +9,7 @@
 use App\Models\Application;
 use App\Models\Project;
 use App\Models\Server;
+use App\Models\Service;
 use App\Models\StandaloneDocker;
 use App\Models\Team;
 use App\Services\Platform\PublicUrl;
@@ -87,4 +88,27 @@ it('gives SERVICE_URL_* the public port of the node, and SERVICE_FQDN_* only the
 })->with([
     'proxy on 80' => [null, 'http://web.localhost'],
     'proxy on 8080' => [8080, 'http://web.localhost:8080'],
+]);
+
+it('gives SERVICE_URL_* of one-click services the public port of the node, and keeps the domain', function (?int $http, string $url) {
+    $server = portsServer($http);
+    $server->settings->forceFill(['wildcard_domain' => 'http://localhost'])->save();
+    $destination = StandaloneDocker::withoutEvents(fn () => StandaloneDocker::forceCreate(['uuid' => (string) new Cuid2, 'name' => 'd', 'network' => 'n', 'server_id' => $server->id]));
+    $project = Project::forceCreate(['uuid' => (string) new Cuid2, 'name' => 'P', 'team_id' => $server->team_id]);
+    $service = Service::create([
+        'name' => 'tool', 'docker_compose_raw' => "services:\n  web:\n    image: nginx\n    environment:\n      - SERVICE_URL_WEB_8080\n",
+        'environment_id' => $project->environments()->first()->id, 'server_id' => $server->id,
+        'destination_id' => $destination->id, 'destination_type' => $destination->getMorphClass(),
+    ]);
+
+    $service->fresh()->parse();
+    $value = $service->fresh()->environment_variables->firstWhere('key', 'SERVICE_URL_WEB')?->value;
+    $domain = $service->fresh()->applications->firstWhere('name', 'web')?->fqdn;
+
+    expect($value)->toMatch($url)
+        // The domain keeps meaning the port of the container.
+        ->and($domain)->toMatch('#^http://web-[a-z0-9]+\.localhost:8080$#');
+})->with([
+    'proxy on 80' => [null, '#^http://web-[a-z0-9]+\.localhost$#'],
+    'proxy on 9080' => [9080, '#^http://web-[a-z0-9]+\.localhost:9080$#'],
 ]);

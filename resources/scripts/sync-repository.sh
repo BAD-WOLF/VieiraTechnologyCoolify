@@ -4,14 +4,36 @@
 # has. Files the application wrote there itself (never part of a deployment) are kept.
 #
 #   tar -C <checkout> -cf - . | sync-repository.sh <directory>
+#   sync-repository.sh --file <name> <directory> < <file>      one file (a mount of a file)
 #
 # Deployments run it in a throwaway container that mounts only that directory: a symbolic link
 # the application left there can only point inside that container, never to the server.
 set -u
 set -o pipefail
 
-DIR=${1:?usage: sync-repository.sh <directory>}
 MANIFEST=.hostrema-files
+
+if [ "${1:-}" = --file ]; then
+    NAME=${2:?usage: sync-repository.sh --file <name> <directory>}
+    DIR=${3:?usage: sync-repository.sh --file <name> <directory>}
+    case "$NAME" in '' | . | .. | */*) echo "Invalid file name: $NAME" >&2; exit 2 ;; esac
+    mkdir -p -- "$DIR" || exit 1
+    target="$DIR/$NAME"
+    # Docker makes an empty directory where a mounted file is missing: the file takes its place.
+    if [ -d "$target" ] && [ ! -L "$target" ] && ! rmdir -- "$target" 2>/dev/null; then
+        echo "$target is a directory with files in it: the file of the repository cannot go there." >&2
+        exit 1
+    fi
+    if ! cat >"$target.hostrema-new" || ! mv -f -- "$target.hostrema-new" "$target"; then
+        rm -f -- "$target.hostrema-new"
+        echo "Could not write $target." >&2
+        exit 1
+    fi
+    echo "Repository file on the server: $NAME."
+    exit 0
+fi
+
+DIR=${1:?usage: sync-repository.sh <directory>}
 
 work=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$work"' EXIT
@@ -46,6 +68,12 @@ else
     first=1
 fi
 
+# Docker makes empty directories where mounted files were missing: the files take their place.
+while IFS= read -r path; do
+    if [ -d "$DIR/$path" ] && [ ! -L "$DIR/$path" ]; then
+        rmdir -- "$DIR/$path" 2>/dev/null || true
+    fi
+done <"$work/list"
 if ! cp -a -- "$work/new/." "$DIR/"; then
     echo "Could not copy the files of the deployment into $DIR." >&2
     exit 1

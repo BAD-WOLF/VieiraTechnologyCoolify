@@ -492,6 +492,31 @@ it('uses the SSH port of a host only for that host', function () {
         ->and($injectionErr)->toContain('Invalid SSH port setting');
 });
 
+it('reaches Bitbucket over SSH on ssh.bitbucket.org, checked against the pinned key of bitbucket.org', function () {
+    gitRequire('ssh', 'ssh-keygen');
+    $area = gitArea();
+    // An ssh that notes what OpenSSH would do for the host (ssh -G reads the same options), and fails.
+    $bin = "{$area['dir']}/fake-ssh";
+    File::ensureDirectoryExists($bin);
+    $real = trim((string) shell_exec('command -v ssh'));
+    file_put_contents("$bin/ssh", "#!/usr/bin/env bash\nargs=()\nfor argument in \"\$@\"; do case \"\$argument\" in git-upload-pack*|git-receive-pack*) break ;; esac; args+=(\"\$argument\"); done\n"
+        ."'$real' -G \"\${args[@]}\" >>'{$area['dir']}/ssh-g.log' 2>&1\nexit 128\n");
+    chmod("$bin/ssh", 0755);
+
+    gitRun($area, $area['dir'], ['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', "{$area['dir']}/deploy"]);
+
+    [$exit] = gitCheckout($area, "{$area['dir']}/artifacts/deploy", [
+        'GC_URL' => 'git@bitbucket.org:owner/app.git', 'GC_BRANCH' => 'main', 'GC_MODE' => 'key', 'GC_KEY_FILE' => "{$area['dir']}/deploy", 'PATH' => "$bin:".getenv('PATH'),
+    ]);
+    $effective = collect(file("{$area['dir']}/ssh-g.log", FILE_IGNORE_NEW_LINES))->mapWithKeys(fn ($line) => [strtok($line, ' ') => substr($line, strpos($line, ' ') + 1)]);
+
+    expect($exit)->not->toBe(0)
+        ->and($effective['hostname'] ?? null)->toBe('ssh.bitbucket.org')
+        ->and($effective['hostkeyalias'] ?? null)->toBe('bitbucket.org')
+        ->and($effective['port'] ?? null)->toBe('22')
+        ->and($effective['stricthostkeychecking'] ?? null)->toBe('accept-new');
+});
+
 it('checks out a tag or a branch given as the commit of the deployment', function () {
     $area = gitArea();
     gitRepo($area, 'owner/app.git', ['index.html' => 'v1']);

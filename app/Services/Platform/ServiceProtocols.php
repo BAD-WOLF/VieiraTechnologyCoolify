@@ -114,6 +114,68 @@ final class ServiceProtocols
         return $dependents;
     }
 
+    /** A Host header the proxy may send instead of the browser's: a name, maybe with a port. */
+    public static function validUpstreamHost(?string $host): bool
+    {
+        return is_string($host) && strlen($host) <= 255 && preg_match('/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$/', $host) === 1;
+    }
+
+    /**
+     * The proxy sends $hosts[service] as the Host of the requests to each service (its web server
+     * answers a fixed name), and the browser's in X-Forwarded-Host, as both proxies do.
+     *
+     * @param  array<string, string>  $hosts  by service
+     */
+    public static function withUpstreamHosts(array $compose, array $hosts, string $suffix): array
+    {
+        foreach ($hosts as $service => $host) {
+            if (! isset($compose['services'][$service]) || ! self::validUpstreamHost($host)) {
+                continue;
+            }
+            $labels = (array) ($compose['services'][$service]['labels'] ?? []);
+            $map = [];
+            foreach (LabelPolicy::toPairs($labels) as [$key, $value]) {
+                $map[$key] = $value;
+            }
+            $middleware = 'hostrema-host-'.trim(preg_replace('/[^a-z0-9]+/', '-', strtolower("{$service}-{$suffix}")), '-');
+            foreach (array_keys($map) as $key) {
+                if (preg_match('/^traefik\.http\.routers\.([^.]+)\.rule$/', $key, $match)) {
+                    $map["traefik.http.middlewares.{$middleware}.headers.customrequestheaders.Host"] = $host;
+                    $chain = "traefik.http.routers.{$match[1]}.middlewares";
+                    $map[$chain] = implode(',', [...array_filter(explode(',', (string) ($map[$chain] ?? ''))), $middleware]);
+                } elseif (preg_match('/^(caddy_\d+)\.reverse_proxy$/', $key, $match)) {
+                    $map["{$match[1]}.reverse_proxy.header_up"] = "Host {$host}";
+                }
+            }
+            $compose['services'][$service]['labels'] = array_is_list($labels)
+                ? array_map(fn (string $key, string $value) => "{$key}={$value}", array_keys($map), array_values($map))
+                : $map;
+        }
+
+        return $compose;
+    }
+
+    /**
+     * The domains of an application (docker_compose_domains) without those of $services, which
+     * are kept under the name the form uses (php-fpm is php_fpm), as the parser reads them.
+     *
+     * @return array{0: array, 1: list<string>} the domains left, and "service: domain" for each removed
+     */
+    public static function withoutDomains(array $domains, array $services): array
+    {
+        $removed = [];
+        foreach ($services as $service) {
+            foreach (array_unique([str($service)->replace('-', '_')->replace('.', '_')->value(), $service]) as $key) {
+                if (filled(data_get($domains, "{$key}.domain"))) {
+                    $removed[] = "{$service}: ".$domains[$key]['domain'];
+                    unset($domains[$key]);
+                }
+            }
+        }
+
+        return [$domains, $removed];
+    }
+
     /** Command (on the server) that probes $host:$port from $helper. */
     public static function probeCommand(string $helper, string $host, int $port, array $hosts): string
     {
@@ -145,15 +207,17 @@ final class ServiceProtocols
      * @param  array{protocol: string, detail: string, statuses: array<string, string>}  $result
      * @param  list<string>  $hosts  the hosts of its domains
      * @param  bool  $unrouted  whether the deployment removes the route (else the user must)
+     * @param  ?string  $field  the name of the service in the settings of the application (a
+     *                          preview deploys it as <name>-pr-N)
      * @return list<array{0: string, 1: string}>
      */
-    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true): array
+    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true, ?string $field = null): array
     {
         $domains = implode(', ', $hosts);
         $route = $unrouted ? "Its domain ({$domains}) was removed" : "Remove its domain ({$domains})";
 
         return match ($result['protocol']) {
-            'http' => [...self::virtualHosts($service, $port, $result['statuses'], $hosts), ...self::applicationErrors($service, $port, $result['statuses'], $hosts)],
+            'http' => [...self::virtualHosts($service, $port, $result['statuses'], $hosts, $field ?? $service), ...self::applicationErrors($service, $port, $result['statuses'], $hosts)],
             'https' => [['warning', "Service {$service} speaks HTTPS on port {$port}: the proxy sends it plain HTTP, so {$domains} fails. Make it listen with plain HTTP on that port (the proxy handles TLS)."]],
             'fastcgi' => [['error', "Service {$service} speaks FastCGI on port {$port}, not HTTP: a domain there can only answer 502. {$route}; the HTTP server of the application reaches it at {$service}:{$port}."]],
             'tcp' => [['error', "Service {$service} does not speak HTTP on port {$port} (it answered \"{$result['detail']}\"): a domain there can only answer 502. {$route}; the other services reach it at {$service}:{$port}."]],
@@ -218,7 +282,7 @@ final class ServiceProtocols
      * @param  list<string>  $hosts
      * @return list<array{0: string, 1: string}>
      */
-    private static function virtualHosts(string $service, int $port, array $statuses, array $hosts): array
+    private static function virtualHosts(string $service, int $port, array $statuses, array $hosts, string $field): array
     {
         $failing = array_filter($hosts, fn (string $host) => in_array($statuses[$host] ?? '', ['400', '404', '421'], true));
         // Another name answered something else (even an error of the application): another server serves it.
@@ -228,6 +292,6 @@ final class ServiceProtocols
         }
         $failing = array_values($failing);
 
-        return [['warning', "Service {$service} answers {$statuses[$failing[0]]} for ".implode(', ', $failing)." but {$statuses[$working[0]]} for {$working[0]} on port {$port}: its HTTP server does not serve the domain (it serves other names, and what answers the rest says {$statuses[$failing[0]]}). The proxy keeps the Host the browser sends. Add the domain to the names its configuration serves, or make the server that serves the application the default one."]];
+        return [['warning', "Service {$service} answers {$statuses[$failing[0]]} for ".implode(', ', $failing)." but {$statuses[$working[0]]} for {$working[0]} on port {$port}: its HTTP server does not serve the domain (it serves other names, and what answers the rest says {$statuses[$failing[0]]}). The proxy keeps the Host the browser sends. Add the domain to the names its configuration serves, make the server that serves the application the default one, or set \"Host sent to {$field}\" to {$working[0]} next to its domain."]];
     }
 }

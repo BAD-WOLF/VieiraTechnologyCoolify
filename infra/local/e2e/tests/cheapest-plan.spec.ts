@@ -120,6 +120,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await logged(/New container started\./);
             // Found by what the port answers, not by the name of the service.
             await logged(/Service php-fpm speaks FastCGI on port 9001, not HTTP: a domain there can only answer 502\. Its domain .* was removed/);
+            await logged(/Removed the domains of services that do not speak HTTP \(set them again if a probe was wrong\): php-fpm: http:\/\//);
             await logged(/Started php-fpm again without a route of the proxy\./);
             await logged(/Restarted nginx, which depend on them/);
             // The default server of the image says 404 for the domain; server_name localhost is the application.
@@ -138,6 +139,27 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await expect(page.getByText(/that port 9001 speaks fastcgi, not HTTP/)).toBeVisible({ timeout: 60_000 });
             await expect(page.getByText('Domains for nginx')).toBeVisible();
             await expect(page.getByText('Domains for php-fpm')).toHaveCount(0);
+        });
+
+        await test.step('nginx serves its domain once the proxy sends the Host it answers', async () => {
+            const domain = (await page.locator('[id="parsedServiceDomains.nginx.domain"]').inputValue()).split(',')[0];
+            const status = async () => {
+                const tab = await page.context().newPage();
+                const response = await tab.goto(domain);
+                const code = response?.status();
+                await tab.close();
+                return code;
+            };
+            // Through the real proxy: the default server of the image answers the domain.
+            expect(await status()).toBe(404);
+            await page.locator('[id="parsedServiceDomains.nginx.upstream_host"]').fill('localhost');
+            await page.locator('form').filter({ has: page.locator('#application\\.docker_compose_location') }).getByRole('button', { name: 'Save' }).click();
+            await page.getByRole('button', { name: 'Deploy' }).first().click();
+            const logged = (text: RegExp) => expect(page.getByText(text).first()).toBeVisible({ timeout: 20 * 60_000 });
+            await logged(/The proxy sends Host: localhost to service nginx/);
+            await logged(/Gracefully shutting down build container/);
+            // Now the server of the application answers (without its dependencies, with an error, not 404).
+            await expect.poll(status, { timeout: 120_000 }).not.toBe(404);
         });
     } finally {
         await context.close();

@@ -58,14 +58,18 @@ function commandArguments(string $command): array
     return explode("\0", rtrim($process->getOutput(), "\0"));
 }
 
-it('pins the SSH host keys that GitHub, GitLab and Bitbucket publish', function () {
+it('pins the SSH host keys that GitHub, GitLab and Bitbucket publish, also under the other names they serve them', function () {
     $fingerprints = collect(GitCheckout::entries(GitCheckout::PINNED_KNOWN_HOSTS))->mapWithKeys(fn ($entry) => [$entry['host'] => $entry['fingerprint']]);
 
-    // docs.github.com (githubs-ssh-key-fingerprints), GitLab.com documentation, Atlassian (ssh-host-key-changes).
+    // docs.github.com (githubs-ssh-key-fingerprints; using SSH over the HTTPS port), GitLab.com
+    // documentation, Atlassian (ssh-host-key-changes; the move of SSH to ssh.bitbucket.org).
     expect($fingerprints->all())->toBe([
         'github.com' => 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU',
+        '[ssh.github.com]:443' => 'SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU',
         'gitlab.com' => 'SHA256:eUXGGm1YGsMAS7vkcx6JOJdOGHPem5gQp4taiCfCLB8',
         'bitbucket.org' => 'SHA256:ybgmFkzwOSotHTHLJgHO0QN8L0xErw6vd0VhFA9m3SM',
+        'ssh.bitbucket.org' => 'SHA256:ybgmFkzwOSotHTHLJgHO0QN8L0xErw6vd0VhFA9m3SM',
+        '[altssh.bitbucket.org]:443' => 'SHA256:ybgmFkzwOSotHTHLJgHO0QN8L0xErw6vd0VhFA9m3SM',
     ]);
 });
 
@@ -268,4 +272,33 @@ it('shows the trusted host keys on the Source page and forgets them', function (
         ->assertSee('No host trusted yet.');
 
     expect($application->fresh()->git_known_hosts)->toBeNull();
+});
+
+it('trusts host keys pasted before the first connection, but never for a pinned provider', function () {
+    $team = Team::factory()->create();
+    $user = User::factory()->create();
+    $team->members()->attach($user, ['role' => 'owner']);
+    $application = savedCheckoutApplication($team);
+    $this->actingAs($user);
+    session(['currentTeam' => $team]);
+    $line = '[git.example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf';
+
+    Livewire::test(GitHostKeys::class, ['application' => $application->fresh()])
+        ->set('knownHosts', 'not a key')
+        ->call('trust')
+        ->assertDispatched('error')
+        ->set('knownHosts', 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf')
+        ->call('trust')
+        ->assertDispatched('error', 'github.com: the key its provider publishes is always checked, nothing else can be trusted for it.');
+    expect($application->fresh()->git_known_hosts)->toBeNull();
+
+    Livewire::test(GitHostKeys::class, ['application' => $application->fresh()])
+        ->set('knownHosts', "# git.example.com:2222 SSH-2.0-OpenSSH_9.6\n\n{$line}\n")
+        ->call('trust')
+        ->assertDispatched('success', 'Trusted 1 SSH host key(s): deployments now refuse those hosts if they present another key.')
+        ->assertSet('knownHosts', '')
+        ->assertSee('SHA256:eUXGGm1YGsMAS7vkcx6JOJdOGHPem5gQp4taiCfCLB8');
+
+    expect($application->fresh()->git_known_hosts)->toBe("{$line}\n")
+        ->and(GitCheckout::pinnedHostsIn('[github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf'))->toBe(['[github.com]:443']);
 });

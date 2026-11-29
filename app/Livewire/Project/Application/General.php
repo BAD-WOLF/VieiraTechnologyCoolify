@@ -69,6 +69,8 @@ class General extends Component
             'application.name' => ValidationPatterns::nameRules(),
             'application.description' => ValidationPatterns::descriptionRules(),
             'application.fqdn' => 'nullable',
+            // A name the web server of the service answers, maybe with a port (no other header can slip in).
+            'parsedServiceDomains.*.upstream_host' => ['nullable', 'string', 'max:255', 'regex:/^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$/'],
             'application.git_repository' => 'required',
             'application.git_branch' => 'required',
             'application.git_commit_sha' => 'nullable',

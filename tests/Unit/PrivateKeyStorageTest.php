@@ -17,6 +17,7 @@ class PrivateKeyStorageTest extends TestCase
         $this->actingAs(\App\Models\User::factory()->create());
     }
 
+    /** As the model stores it (formatPrivateKey): one final newline, which OpenSSH needs. */
     protected function getValidPrivateKey(): string
     {
         return '-----BEGIN OPENSSH PRIVATE KEY-----
@@ -25,7 +26,8 @@ QyNTUxOQAAACBbhpqHhqv6aI67Mj9abM3DVbmcfYhZAhC7ca4d9UCevAAAAJi/QySHv0Mk
 hwAAAAtzc2gtZWQyNTUxOQAAACBbhpqHhqv6aI67Mj9abM3DVbmcfYhZAhC7ca4d9UCevA
 AAAECBQw4jg1WRT2IGHMncCiZhURCts2s24HoDS0thHnnRKVuGmoeGq/pojrsyP1pszcNV
 uZx9iFkCELtxrh31QJ68AAAAEXNhaWxANzZmZjY2ZDJlMmRkAQIDBA==
------END OPENSSH PRIVATE KEY-----';
+-----END OPENSSH PRIVATE KEY-----
+';
     }
 
     /** @test */

@@ -62,6 +62,56 @@ it('finds the services that depend on others, in both forms of depends_on', func
         ->and(ServiceProtocols::dependents($compose, ['nginx']))->toBe([]);
 });
 
+it('removes the domains of services under the name the form keeps them', function () {
+    $domains = ['php_fpm' => ['domain' => 'http://php.localhost'], 'nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']];
+
+    expect(ServiceProtocols::withoutDomains($domains, ['php-fpm', 'api.v2']))->toBe([
+        ['nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']],
+        ['php-fpm: http://php.localhost'],
+    ])->and(ServiceProtocols::withoutDomains(['db' => ['domain' => 'http://db.localhost']], ['db']))->toBe([[], ['db: http://db.localhost']]);
+});
+
+it('accepts only a name, maybe with a port, as the Host sent to a service', function (?string $host, bool $valid) {
+    expect(ServiceProtocols::validUpstreamHost($host))->toBe($valid);
+})->with([
+    ['localhost', true], ['app.internal', true], ['web:8080', true], ['a', true],
+    [null, false], ['', false], ['local host', false], ["localhost\r\nX-Admin: 1", false], ['-bad', false], ['x:123456', false], ['http://x', false],
+]);
+
+it('makes the proxy send another Host to a service, keeping its other routes and middlewares', function () {
+    $compose = ['services' => [
+        'web' => ['labels' => [
+            'traefik.enable=true',
+            'traefik.http.routers.http-0-app-web.rule=Host(`app.example.com`) && PathPrefix(`/`)',
+            'traefik.http.routers.http-0-app-web.middlewares=redirect-to-https',
+            'traefik.http.routers.https-0-app-web.rule=Host(`app.example.com`) && PathPrefix(`/`)',
+            'caddy_0=https://app.example.com',
+            'caddy_0.reverse_proxy={{upstreams 80}}',
+        ]],
+        'api' => ['labels' => ['traefik.http.routers.api.rule' => 'Host(`api.example.com`)']],
+        'db' => ['image' => 'mysql'],
+    ]];
+
+    $result = ServiceProtocols::withUpstreamHosts($compose, ['web' => 'localhost', 'api' => 'api.internal:8080', 'db' => 'x', 'gone' => 'y'], 'App1');
+
+    expect($result['services']['web']['labels'])->toBe([
+        'traefik.enable=true',
+        'traefik.http.routers.http-0-app-web.rule=Host(`app.example.com`) && PathPrefix(`/`)',
+        'traefik.http.routers.http-0-app-web.middlewares=redirect-to-https,hostrema-host-web-app1',
+        'traefik.http.routers.https-0-app-web.rule=Host(`app.example.com`) && PathPrefix(`/`)',
+        'caddy_0=https://app.example.com',
+        'caddy_0.reverse_proxy={{upstreams 80}}',
+        'traefik.http.middlewares.hostrema-host-web-app1.headers.customrequestheaders.Host=localhost',
+        'traefik.http.routers.https-0-app-web.middlewares=hostrema-host-web-app1',
+        'caddy_0.reverse_proxy.header_up=Host localhost',
+    ])->and($result['services']['api']['labels'])->toBe([
+        'traefik.http.routers.api.rule' => 'Host(`api.example.com`)',
+        'traefik.http.middlewares.hostrema-host-api-app1.headers.customrequestheaders.Host' => 'api.internal:8080',
+        'traefik.http.routers.api.middlewares' => 'hostrema-host-api-app1',
+    ])->and($result['services']['db'])->toBe(['image' => 'mysql', 'labels' => []])
+        ->and(ServiceProtocols::withUpstreamHosts($compose, ['web' => 'bad host'], 'x'))->toBe($compose);
+});
+
 it('reads what the probe found', function () {
     expect(ServiceProtocols::parse("protocol http\nstatus app.example.com 404\nstatus localhost 200\n"))->toBe(['protocol' => 'http', 'detail' => '', 'statuses' => ['app.example.com' => '404', 'localhost' => '200']])
         ->and(ServiceProtocols::parse('protocol tcp -ERR unknown'))->toBe(['protocol' => 'tcp', 'detail' => '-ERR unknown', 'statuses' => []])
@@ -191,4 +241,54 @@ it('explains missing dependencies without proposing to change the files of the r
         ->toContain('The platform never changes composer.json or composer.lock.')
         ->and($noComposer)->toContain('The container has no composer command.')
         ->and($compatible)->not->toContain('cannot install');
+});
+
+it('finds what composer.lock needs that the PHP of the container lacks', function () {
+    $lock = [
+        'platform' => ['php' => '>=7.2.5', 'ext-ctype' => '*'],
+        'packages' => [
+            ['name' => 'symfony/console', 'version' => 'v6.4.0', 'require' => ['php' => '>=8.1', 'symfony/polyfill-mbstring' => '~1.0']],
+            ['name' => 'symfony/string', 'version' => 'v6.4.0', 'require' => ['php' => '>=8.1']],
+            ['name' => 'symfony/intl', 'version' => 'v6.4.0', 'require' => ['ext-intl' => '*']],
+            ['name' => 'composer/semver', 'version' => '3.4.0', 'require' => ['composer-runtime-api' => '^2.0']],
+        ],
+    ];
+
+    $old = ComposerDiagnosis::platformProblems($lock, '7.3.11', ['core', 'ctype', 'Zend OPcache'], 1);
+    $new = ComposerDiagnosis::platformProblems($lock, '8.3.6-1+ubuntu', ['core', 'ctype', 'intl'], 2);
+
+    expect($old)->toBe([
+        'php >=8.1 for symfony/console v6.4.0, symfony/string v6.4.0',
+        'the ext-intl extension for symfony/intl v6.4.0',
+        'Composer ^2.0 (composer-runtime-api) for composer/semver 3.4.0',
+    ])->and($new)->toBe([])
+        ->and(ComposerDiagnosis::platformMessage('php', $old, '7.3.11'))->toContain('Service php: composer.lock needs what the container does not have (it runs PHP 7.3.11): php >=8.1 for symfony/console')
+        ->toContain('The platform never changes composer.json or composer.lock.')
+        ->and(ComposerDiagnosis::platformMessage('php', [], '8.3.6'))->toBeNull()
+        // Unknown extensions (php-fpm without -m) are not reported as missing.
+        ->and(ComposerDiagnosis::platformProblems($lock, '8.3.0', [], 2))->toBe([]);
+});
+
+it('reads what the check of the container printed', function () {
+    expect(ComposerDiagnosis::parseContainerCheck("runs-php\nphpversion=7.3.11\nextensions=core,ctype,zend opcache\ncomposer=Composer version 2.11.2 2025-05-01\n"))->toBe([
+        'runs_php' => true, 'php_version' => '7.3.11', 'extensions' => ['core', 'ctype', 'zend opcache'], 'installed' => false, 'composer' => 'Composer version 2.11.2 2025-05-01',
+    ])->and(ComposerDiagnosis::parseContainerCheck("installed\n"))->toBe([
+        'runs_php' => false, 'php_version' => null, 'extensions' => [], 'installed' => true, 'composer' => null,
+    ]);
+});
+
+it('checks the PHP of a container with a real shell and PHP', function () {
+    if (! is_executable(PHP_BINARY) || (new Symfony\Component\Process\Process(['sh', '-c', 'command -v php']))->run() !== 0) {
+        $this->markTestSkipped('No php command here.');
+    }
+    $autoload = tempnam(sys_get_temp_dir(), 'autoload');
+    $process = new Symfony\Component\Process\Process(['sh', '-c', ComposerDiagnosis::containerCheckScript(), 'sh', $autoload]);
+    $process->mustRun();
+    unlink($autoload);
+    $found = ComposerDiagnosis::parseContainerCheck($process->getOutput());
+
+    expect($found['runs_php'])->toBeTrue()
+        ->and($found['php_version'])->toMatch('/^\d+\.\d+\.\d+/')
+        ->and($found['extensions'])->toContain('core')
+        ->and($found['installed'])->toBeTrue();
 });

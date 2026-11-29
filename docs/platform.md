@@ -375,10 +375,17 @@ temporário que só vira o diretório do deploy quando está completo:
   por HTTPS ou SSH, públicos ou privados, com URLs relativas, de outros hosts e com Git LFS. O
   `.gitmodules` nunca é alterado: as regras de URL ficam numa configuração do Git só daquela execução.
   Um submódulo `git@host:...` sem chave de deploy vem por HTTPS;
-- chaves de host SSH são conferidas: as que GitHub, GitLab e Bitbucket publicam ficam fixadas; um host
-  novo é aceito na primeira conexão e lembrado pela aplicação (em qualquer servidor), e o deploy recusa
-  esse host se a chave mudar. Se o host trocou de chave de verdade, esqueça as chaves na aba **Source**
-  da aplicação e faça o deploy de novo. Nada usa `StrictHostKeyChecking=no`;
+- chaves de host SSH são conferidas: as que GitHub, GitLab e Bitbucket publicam ficam fixadas, também
+  nos outros nomes em que eles servem as mesmas chaves (`[ssh.github.com]:443`, `ssh.bitbucket.org` e
+  `[altssh.bitbucket.org]:443`; o `altssh.gitlab.com` não, porque a documentação atual do GitLab não
+  pôde ser conferida). Um host novo é aceito na primeira conexão e lembrado pela aplicação (em qualquer
+  servidor), e o deploy recusa esse host se a chave mudar. Para não depender da primeira conexão, cole
+  as linhas do `known_hosts` do seu host em **Trust host keys before the first connection**, na aba
+  **Source** (as fixadas não aceitam outra chave). Se o host trocou de chave de verdade, esqueça as
+  chaves na mesma aba e faça o deploy de novo. Nada usa `StrictHostKeyChecking=no`;
+- o Bitbucket Cloud passou o Git por SSH para `ssh.bitbucket.org` (o `bitbucket.org` deixa de aceitar
+  SSH em 10/12/2026): uma URL `git@bitbucket.org:...` continua funcionando, porque a conexão vai para
+  `ssh.bitbucket.org` e a chave é conferida com a fixada do `bitbucket.org` (as mesmas chaves);
 - token da GitHub App e chave de deploy chegam ao container num arquivo enviado por SCP, nunca num
   comando (os comandos vão para o log), e são apagados logo depois;
 - falhas de rede são repetidas pelo próprio script, sempre num diretório novo, guardando o primeiro
@@ -400,6 +407,22 @@ temporário que só vira o diretório do deploy quando está completo:
   nos arquivos dos que estão rodando), por um container descartável que só enxerga o diretório da
   aplicação. Saem os arquivos do deploy anterior que o commit não tem mais; os que a aplicação gravou lá
   ficam. `.hostrema-compose.yaml`, `.hostrema.env` e `.hostrema-files` são nomes reservados.
+- Um preview (pull request) tem diretório próprio, `<uuid>-pr-N`, que é o que o parser monta para `.`
+  no preview: a cópia do diretório base do commit do PR, o compose, o `.env` e o `README.md` dele. Os
+  outros caminhos montados vão para `<caminho>-pr-N`, ao lado dos da aplicação, como o parser os monta.
+  Nada do preview substitui um arquivo da produção (antes, o `.env` do preview ficava no lugar do da
+  produção). O que um preview monta é apagado com ele (inclusive dentro do diretório da aplicação, por
+  um container que só enxerga esse diretório), e os diretórios dos previews saem com a aplicação quando
+  "delete configurations" está marcado.
+- Com servidor de build, o checkout fica no servidor de build: "Preserve Repository" não copia os
+  arquivos para o servidor onde a aplicação roda, e o log diz isso.
+
+### Servidores acessados sem root
+
+Num servidor em que o Coolify entra com outro usuário (com `sudo`), o `sudo` vai só nos comandos que o
+shell do servidor roda: o que está entre aspas, como o script que um container roda
+(`docker exec ... bash -c '...'`), fica como está, porque o container não tem `sudo`. Os nós da
+plataforma usam root.
 
 ### Depois que os containers sobem
 
@@ -413,12 +436,17 @@ temporário que só vira o diretório do deploy quando está completo:
   container novo. A tela da aplicação diz por que ele não tem domínio.
 - Um servidor HTTP que responde 404 para o domínio e outra coisa para `localhost` (um `server_name`
   que não inclui o domínio, com um `default_server` que responde 404) é apontado com o que mudar. O
-  proxy mantém o `Host` que o navegador envia; a plataforma não reescreve o `Host`.
+  proxy mantém o `Host` que o navegador envia, a menos que você preencha **Host sent to <serviço>** ao
+  lado do domínio: então o proxy envia esse `Host` (o nome que o navegador usou vai em
+  `X-Forwarded-Host`), no Traefik e no Caddy, e o teste usa esse nome. Um preview envia o mesmo `Host`
+  e já sobe sem rota nos serviços que a produção achou que não falam HTTP (o preview perde o domínio
+  deles, a aplicação não).
 - Onde um container que roda PHP monta um diretório com `composer.json`, o deploy confere
   `vendor/autoload.php` dentro dele e explica a falta: a montagem cobre o que a imagem instalou, não há
   `composer` no container, ou o `composer.lock` tem pacotes que esse Composer não instala
   (`composer-plugin-api` de outra versão maior, como `ocramius/package-versions` 1.4.2 e `symfony/flex`
-  1.5.3 com o Composer 2).
+  1.5.3 com o Composer 2). Também confere o que o `composer.lock` pede da plataforma (versão do PHP,
+  extensões `ext-*`, `composer-runtime-api`) contra o PHP do container, com o CLI ou só o `php-fpm`.
 
 O que fica com você: instalar as dependências (no Dockerfile ou ao iniciar o container), as versões de
 PHP e do Composer da imagem, o `composer.json`/`composer.lock` (a plataforma nunca os altera) e a
@@ -429,7 +457,7 @@ configuração do seu servidor web (nomes que ele atende). A plataforma diagnost
 O domínio de uma aplicação nunca leva a porta pública: no Coolify a porta do domínio é a do container.
 Quando o proxy de um nó não está em 80 e 443 (o ambiente local que achou a 80 em uso), o nó guarda as
 portas publicadas (`php artisan platform:node-ports <nó> --http=8080 --https=8443`), e os links, o
-`SERVICE_URL_*` e o `COOLIFY_URL` as usam. O `hostrema-local.sh` grava as portas a cada subida, e o
+`SERVICE_URL_*` (das aplicações e dos serviços prontos) e o `COOLIFY_URL` as usam. O `hostrema-local.sh` grava as portas a cada subida, e o
 `doctor` confere se batem.
 
 ## Limites por cliente no nó (wiki 4)

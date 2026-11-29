@@ -154,6 +154,10 @@ for entry in $GC_SSH_PORTS; do
     fi
     printf 'Host %s\n    Port %s\n' "$host" "$port" >>"$WORK/ssh_config"
 done
+# Bitbucket Cloud serves Git over SSH on ssh.bitbucket.org, with the keys of bitbucket.org, which
+# stops answering SSH (10 December 2026): an URL of bitbucket.org keeps working, still checked
+# against the pinned key of bitbucket.org.
+printf 'Host bitbucket.org\n    HostName ssh.bitbucket.org\n    HostKeyAlias bitbucket.org\n' >>"$WORK/ssh_config"
 ssh_args=(ssh -F "$WORK/ssh_config" -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4
     -o LogLevel=ERROR -o StrictHostKeyChecking=accept-new -o UpdateHostKeys=no -o HashKnownHosts=no
     -o "UserKnownHostsFile=$GC_KNOWN_HOSTS" -o "GlobalKnownHostsFile=$GC_PINNED_HOSTS" -o IdentitiesOnly=yes)

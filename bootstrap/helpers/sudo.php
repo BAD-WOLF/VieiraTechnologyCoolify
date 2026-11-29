@@ -56,25 +56,79 @@ function parseCommandsByLineForSudo(Collection $commands, Server $server): array
         return $line;
     });
 
-    $commands = $commands->map(function ($line) {
-        $line = str($line);
-        if (str($line)->contains('$(')) {
-            $line = $line->replace('$(', '$(sudo ');
-        }
-        if (str($line)->contains('||')) {
-            $line = $line->replace('||', '|| sudo');
-        }
-        if (str($line)->contains('&&')) {
-            $line = $line->replace('&&', '&& sudo');
-        }
-        if (str($line)->contains(' | ')) {
-            $line = $line->replace(' | ', ' | sudo ');
-        }
-
-        return $line->value();
-    });
+    $commands = $commands->map(fn ($line) => sudoAfterShellOperators($line, ['$(' => '$(sudo ', '||' => '|| sudo', '&&' => '&& sudo', ' | ' => ' | sudo ']));
 
     return $commands->toArray();
+}
+
+/**
+ * Writes the replacement of each operator of $line that the shell of the server runs: outside
+ * quotes, and a command substitution ($( or `) also inside double quotes, as the shell does.
+ * What quotes hold is an argument, such as the script a container runs (docker exec c bash -c
+ * '...'): sudo there would run in the container, which has none.
+ *
+ * @param  array<string, string>  $replacements  operator => replacement, tried in this order
+ */
+function sudoAfterShellOperators(string $line, array $replacements): string
+{
+    $result = '';
+    // Where the scan is: a command ('' at the top, '$(' or '(' inside one, '`'), or a quote.
+    $stack = [''];
+    $length = strlen($line);
+    for ($i = 0; $i < $length; $i++) {
+        $char = $line[$i];
+        $context = end($stack);
+        if ($context === "'") {
+            if ($char === "'") {
+                array_pop($stack);
+            }
+            $result .= $char;
+
+            continue;
+        }
+        if ($char === '\\' && $i + 1 < $length) {
+            $result .= $char.$line[$i + 1];
+            $i++;
+
+            continue;
+        }
+        if (($context === '"' && $char === '"') || ($context === '`' && $char === '`') || (in_array($context, ['$(', '('], true) && $char === ')')) {
+            array_pop($stack);
+            $result .= $char;
+
+            continue;
+        }
+        if (substr($line, $i, 2) === '$(' || $char === '`') {
+            $operator = $char === '`' ? '`' : '$(';
+            $stack[] = $operator;
+            $result .= $replacements[$operator] ?? $operator;
+            $i += strlen($operator) - 1;
+
+            continue;
+        }
+        if ($context === '"') {
+            $result .= $char;
+
+            continue;
+        }
+        if ($char === "'" || $char === '"' || $char === '(') {
+            $stack[] = $char;
+            $result .= $char;
+
+            continue;
+        }
+        foreach ($replacements as $operator => $replacement) {
+            if ($operator !== '$(' && $operator !== '`' && substr($line, $i, strlen($operator)) === $operator) {
+                $result .= $replacement;
+                $i += strlen($operator) - 1;
+
+                continue 2;
+            }
+        }
+        $result .= $char;
+    }
+
+    return $result;
 }
 function parseLineForSudo(string $command, Server $server): string
 {
@@ -87,15 +141,6 @@ function parseLineForSudo(string $command, Server $server): string
             $command = "$command && sudo chown -R $server->user:$server->user $path && sudo chmod -R o-rwx $path";
         }
     }
-    if (str($command)->contains('$(') || str($command)->contains('`')) {
-        $command = str($command)->replace('$(', '$(sudo ')->replace('`', '`sudo ')->value();
-    }
-    if (str($command)->contains('||')) {
-        $command = str($command)->replace('||', '|| sudo ')->value();
-    }
-    if (str($command)->contains('&&')) {
-        $command = str($command)->replace('&&', '&& sudo ')->value();
-    }
 
-    return $command;
+    return sudoAfterShellOperators($command, ['$(' => '$(sudo ', '`' => '`sudo ', '||' => '|| sudo ', '&&' => '&& sudo ']);
 }

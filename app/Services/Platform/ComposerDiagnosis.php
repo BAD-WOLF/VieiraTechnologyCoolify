@@ -29,6 +29,92 @@ final class ComposerDiagnosis
         return $found;
     }
 
+    /**
+     * What composer.lock needs that the PHP of the container lacks: its version, extensions and,
+     * when known, the major version of its Composer (composer-runtime-api, composer-plugin-api).
+     *
+     * @param  list<string>  $extensions  loaded extensions, lower case
+     * @return list<string>
+     */
+    public static function platformProblems(array $lock, ?string $phpVersion, array $extensions, ?int $composerMajor = null): array
+    {
+        $extensions = array_map(fn (string $name) => str_replace(' ', '-', strtolower(trim($name))), $extensions);
+        $needs = [];
+        foreach ([...(array) ($lock['platform'] ?? []), ...(array) ($lock['platform-dev'] ?? [])] as $name => $constraint) {
+            $needs[] = [(string) $name, (string) $constraint, 'composer.json'];
+        }
+        foreach ([...(array) ($lock['packages'] ?? []), ...(array) ($lock['packages-dev'] ?? [])] as $package) {
+            foreach ((array) ($package['require'] ?? []) as $name => $constraint) {
+                $needs[] = [(string) $name, (string) $constraint, ($package['name'] ?? '?').' '.($package['version'] ?? '')];
+            }
+        }
+        $problems = [];
+        foreach ($needs as [$name, $constraint, $who]) {
+            $who = trim($who);
+            if ($name === 'php' && $phpVersion !== null && ! self::satisfies(self::plainVersion($phpVersion), $constraint)) {
+                $problems["php {$constraint}"][] = $who;
+            } elseif (str_starts_with($name, 'ext-') && $extensions !== [] && ! in_array(substr($name, 4), $extensions, true)) {
+                $problems["the {$name} extension"][] = $who;
+            } elseif ($name === 'composer-runtime-api' && $composerMajor !== null && ! self::allowsMajor($constraint, $composerMajor)) {
+                $problems["Composer {$constraint} (composer-runtime-api)"][] = $who;
+            }
+        }
+        $lines = [];
+        foreach ($problems as $need => $packages) {
+            $packages = array_values(array_unique($packages));
+            $lines[] = "{$need} for ".implode(', ', array_slice($packages, 0, 3)).(count($packages) > 3 ? ' and '.(count($packages) - 3).' more' : '');
+        }
+
+        return $lines;
+    }
+
+    /** What to tell about platform problems in the container of $service, or null when there are none. */
+    public static function platformMessage(string $service, array $problems, ?string $phpVersion): ?string
+    {
+        if ($problems === []) {
+            return null;
+        }
+
+        return "Service {$service}: composer.lock needs what the container does not have (it runs PHP ".($phpVersion ?? '?').'): '
+            .implode('; ', $problems).'. composer install refuses this, and code that runs anyway can fail. Use an image with what it needs, or update the dependencies in the repository. The platform never changes composer.json or composer.lock.';
+    }
+
+    /**
+     * Shell script (POSIX sh) for the container: does it run PHP, which version and extensions,
+     * is $1 (vendor/autoload.php) there, which Composer. From the PHP CLI, or php-fpm alone.
+     */
+    public static function containerCheckScript(): string
+    {
+        return 'for php in php php8 php7 php84 php83 php82 php81 php80 php74 php73; do if command -v "$php" >/dev/null 2>&1; then '
+            .'"$php" -r \'echo "runs-php\n", "phpversion=", PHP_VERSION, "\n", "extensions=", strtolower(implode(",", get_loaded_extensions())), "\n";\' 2>/dev/null; found=1; break; fi; done; '
+            .'if [ -z "$found" ]; then for fpm in php-fpm php-fpm8 php-fpm7 /usr/sbin/php-fpm* /usr/local/sbin/php-fpm*; do if command -v "$fpm" >/dev/null 2>&1 || [ -x "$fpm" ]; then '
+            .'echo runs-php; echo "phpversion=$("$fpm" -v 2>/dev/null | head -n 1 | cut -d" " -f2)"; '
+            .'echo "extensions=$("$fpm" -m 2>/dev/null | grep -v "^\\[" | grep -v "^$" | tr "A-Z" "a-z" | tr "\n" ",")"; break; fi; done; fi; '
+            .'if [ -f "$1" ]; then echo installed; fi; if command -v composer >/dev/null 2>&1; then echo "composer=$(composer --version 2>/dev/null | head -n 1)"; fi';
+    }
+
+    /** @return array{runs_php: bool, php_version: ?string, extensions: list<string>, installed: bool, composer: ?string} */
+    public static function parseContainerCheck(string $output): array
+    {
+        preg_match('/^phpversion=(.*)$/m', $output, $php);
+        preg_match('/^extensions=(.*)$/m', $output, $extensions);
+        preg_match('/^composer=(.+)$/m', $output, $composer);
+
+        return [
+            'runs_php' => preg_match('/^runs-php$/m', $output) === 1,
+            'php_version' => trim($php[1] ?? '') ?: null,
+            'extensions' => array_values(array_filter(array_map('trim', explode(',', trim($extensions[1] ?? ''))))),
+            'installed' => preg_match('/^installed$/m', $output) === 1,
+            'composer' => isset($composer[1]) ? trim($composer[1]) : null,
+        ];
+    }
+
+    /** "7.3.11" from "7.3.11-1+ubuntu" or "8.3.0RC1". */
+    private static function plainVersion(string $version): string
+    {
+        return preg_match('/^\d+(\.\d+){0,2}/', trim($version), $match) ? $match[0] : $version;
+    }
+
     /** Whether some version of $major satisfies a Composer version constraint. */
     public static function allowsMajor(string $constraint, int $major): bool
     {
