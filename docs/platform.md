@@ -362,6 +362,76 @@ AnythingLLM, Changedetection), de modo privilegiado (Glances) ou só de portas T
 (`PlatformJourneyTest`) roda a cada sincronização do upstream. Um compose escrito pelo cliente passa pelas
 mesmas regras antes de qualquer coisa ser criada, e a recusa aparece com os motivos.
 
+## Repositórios e deploys: o que a plataforma faz e o que fica com você
+
+### Checkout do Git (`resources/scripts/git-checkout.sh`)
+
+Todo deploy (e o "Load Compose file") faz o checkout dentro de um container auxiliar, num diretório
+temporário que só vira o diretório do deploy quando está completo:
+
+- é o commit do deploy (ou a tag ou branch posta no lugar do commit), não a ponta da branch: o que o
+  deploy registra é o que roda;
+- os submódulos de todos os níveis vêm no commit que o repositório pai registra (também em clone raso),
+  por HTTPS ou SSH, públicos ou privados, com URLs relativas, de outros hosts e com Git LFS. O
+  `.gitmodules` nunca é alterado: as regras de URL ficam numa configuração do Git só daquela execução.
+  Um submódulo `git@host:...` sem chave de deploy vem por HTTPS;
+- chaves de host SSH são conferidas: as que GitHub, GitLab e Bitbucket publicam ficam fixadas; um host
+  novo é aceito na primeira conexão e lembrado pela aplicação (em qualquer servidor), e o deploy recusa
+  esse host se a chave mudar. Se o host trocou de chave de verdade, esqueça as chaves na aba **Source**
+  da aplicação e faça o deploy de novo. Nada usa `StrictHostKeyChecking=no`;
+- token da GitHub App e chave de deploy chegam ao container num arquivo enviado por SCP, nunca num
+  comando (os comandos vão para o log), e são apagados logo depois;
+- falhas de rede são repetidas pelo próprio script, sempre num diretório novo, guardando o primeiro
+  erro; falhas de autenticação, de chave de host, de repositório inexistente ou de commit que não existe
+  mais não são repetidas, e a mensagem diz qual repositório ou submódulo, em que passo e o que fazer.
+  Um comando que chegou ao servidor e falhou (saída diferente de 255) não é repetido como falha de SSH.
+
+### Docker Compose: os arquivos do repositório no servidor
+
+- Quando um serviço monta um caminho que o repositório tem no commit (`.:/app`,
+  `./docker/nginx.conf:...`), o deploy liga sozinho "Preserve Repository During Deployment" e diz quais
+  montagens precisam dele. Volumes nomeados (bancos, por exemplo) não contam. Montagens de caminhos que
+  o repositório não tem (o Docker os cria vazios) ou acima do diretório base aparecem no log.
+- O compose gerado fica ao lado do seu, como `.hostrema-compose.yaml` (mesmos caminhos relativos); seu
+  `docker-compose.yml`/`.yaml`, o `README.md` e o `.env` ficam como estão no commit. Se o repositório
+  tem `.env`, as variáveis da aplicação vão para `.hostrema.env`, que o Docker Compose lê depois do seu
+  (os valores da aplicação continuam valendo), também onde um serviço carrega `.env`.
+- Os arquivos vão para o servidor só quando os containers novos vão subir (um deploy que falha não mexe
+  nos arquivos dos que estão rodando), por um container descartável que só enxerga o diretório da
+  aplicação. Saem os arquivos do deploy anterior que o commit não tem mais; os que a aplicação gravou lá
+  ficam. `.hostrema-compose.yaml`, `.hostrema.env` e `.hostrema-files` são nomes reservados.
+
+### Depois que os containers sobem
+
+- O deploy espera os containers e falha se um sai com erro, reinicia em loop ou não passa no
+  healthcheck, com as últimas linhas do log dele (um que sai com 0 fez o seu trabalho). Assim se separa
+  falha de build, de início e de aplicação que roda mas não funciona.
+- Cada porta que o proxy roteia é testada pelo que responde, nunca pelo nome do serviço: HTTP, HTTPS,
+  FastCGI, TCP (um servidor que fala primeiro ou responde outra coisa), silenciosa ou fechada. Um
+  serviço que não fala HTTP (php-fpm, um banco) perde o domínio e a rota (um domínio ali só daria 502),
+  sobe de novo sem eles, e os serviços que dependem dele (`depends_on`) são reiniciados para achar o
+  container novo. A tela da aplicação diz por que ele não tem domínio.
+- Um servidor HTTP que responde 404 para o domínio e outra coisa para `localhost` (um `server_name`
+  que não inclui o domínio, com um `default_server` que responde 404) é apontado com o que mudar. O
+  proxy mantém o `Host` que o navegador envia; a plataforma não reescreve o `Host`.
+- Onde um container que roda PHP monta um diretório com `composer.json`, o deploy confere
+  `vendor/autoload.php` dentro dele e explica a falta: a montagem cobre o que a imagem instalou, não há
+  `composer` no container, ou o `composer.lock` tem pacotes que esse Composer não instala
+  (`composer-plugin-api` de outra versão maior, como `ocramius/package-versions` 1.4.2 e `symfony/flex`
+  1.5.3 com o Composer 2).
+
+O que fica com você: instalar as dependências (no Dockerfile ou ao iniciar o container), as versões de
+PHP e do Composer da imagem, o `composer.json`/`composer.lock` (a plataforma nunca os altera) e a
+configuração do seu servidor web (nomes que ele atende). A plataforma diagnostica e não reescreve.
+
+### Portas onde os navegadores chegam
+
+O domínio de uma aplicação nunca leva a porta pública: no Coolify a porta do domínio é a do container.
+Quando o proxy de um nó não está em 80 e 443 (o ambiente local que achou a 80 em uso), o nó guarda as
+portas publicadas (`php artisan platform:node-ports <nó> --http=8080 --https=8443`), e os links, o
+`SERVICE_URL_*` e o `COOLIFY_URL` as usam. O `hostrema-local.sh` grava as portas a cada subida, e o
+`doctor` confere se batem.
+
 ## Limites por cliente no nó (wiki 4)
 
 Além do limite de cada container, o cliente inteiro tem um teto em cada nó. Todos os containers dele rodam no slice `tenant-<id>.slice` do systemd (`PLATFORM_TENANT_SLICES=true`), e o script `hostrema-tenant-limits` (role `tenant-limits` do Ansible) aplica as cotas do plano:

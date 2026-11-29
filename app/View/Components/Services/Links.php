@@ -15,7 +15,7 @@ class Links extends Component
     public function __construct(public Service $service)
     {
         $this->links = collect([]);
-        $service->applications()->get()->map(function ($application) {
+        $service->applications()->get()->map(function ($application) use ($service) {
             $type = $application->serviceType();
             if ($type) {
                 $links = generateServiceSpecificFqdns($application);
