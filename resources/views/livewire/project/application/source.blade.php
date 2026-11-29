@@ -95,4 +95,5 @@
             @endcan
         @endif
     </form>
+    <livewire:platform.git-host-keys :application="$application" />
 </div>

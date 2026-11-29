@@ -18,6 +18,7 @@ use App\Models\StandaloneDocker;
 use App\Models\SwarmDocker;
 use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
+use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
 use App\Traits\EnvironmentVariableAnalyzer;
 use App\Traits\ExecuteRemoteCommand;
@@ -585,7 +586,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
         $this->generate_build_env_variables();
 
-        $this->application->loadComposeFile(isInit: false);
+        $this->load_compose_file_from_checkout();
         if ($this->application->settings->is_raw_compose_deployment_enabled) {
             $this->application->oldRawParser();
             $yaml = $composeFile = $this->application->docker_compose_raw;
@@ -1675,54 +1676,30 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 }
             }
         }
-        $this->generate_git_import_commands();
-        $local_branch = $this->branch;
-        if ($this->pull_request_id !== 0) {
-            $local_branch = "pull/{$this->pull_request_id}/head";
-        }
         // Build an exact refspec for ls-remote so we don't match similarly named branches (e.g., changeset-release/main)
         if ($this->pull_request_id === 0) {
-            $lsRemoteRef = "refs/heads/{$local_branch}";
+            $lsRemoteRef = "refs/heads/{$this->application->git_branch}";
+        } elseif ($this->git_type === 'github' || $this->git_type === 'gitea') {
+            $lsRemoteRef = "refs/pull/{$this->pull_request_id}/head";
+        } elseif ($this->git_type === 'gitlab') {
+            $lsRemoteRef = "refs/merge-requests/{$this->pull_request_id}/head";
         } else {
-            if ($this->git_type === 'github' || $this->git_type === 'gitea') {
-                $lsRemoteRef = "refs/pull/{$this->pull_request_id}/head";
-            } elseif ($this->git_type === 'gitlab') {
-                $lsRemoteRef = "refs/merge-requests/{$this->pull_request_id}/head";
-            } else {
-                // Fallback to the original value if provider-specific ref is unknown
-                $lsRemoteRef = $local_branch;
-            }
+            // Fallback to the original value if provider-specific ref is unknown
+            $lsRemoteRef = "pull/{$this->pull_request_id}/head";
         }
-        $private_key = data_get($this->application, 'private_key.private_key');
-        if ($private_key) {
-            $private_key = base64_encode($private_key);
-            $this->execute_remote_command(
-                [
-                    executeInDocker($this->deployment_uuid, 'mkdir -p /root/.ssh'),
-                ],
-                [
-                    executeInDocker($this->deployment_uuid, "echo '{$private_key}' | base64 -d | tee /root/.ssh/id_rsa > /dev/null"),
-                ],
-                [
-                    executeInDocker($this->deployment_uuid, 'chmod 600 /root/.ssh/id_rsa'),
-                ],
-                [
-                    executeInDocker($this->deployment_uuid, "GIT_SSH_COMMAND=\"ssh -o ConnectTimeout=30 -p {$this->customPort} -o Port={$this->customPort} -o LogLevel=ERROR -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null\" git ls-remote {$this->fullRepoUrl} {$lsRemoteRef}"),
-                    'hidden' => true,
-                    'save' => 'git_commit_sha',
-                ]
-            );
-        } else {
-            $this->execute_remote_command(
-                [
-                    executeInDocker($this->deployment_uuid, "GIT_SSH_COMMAND=\"ssh -o ConnectTimeout=30 -p {$this->customPort} -o Port={$this->customPort} -o LogLevel=ERROR -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null\" git ls-remote {$this->fullRepoUrl} {$lsRemoteRef}"),
-                    'hidden' => true,
-                    'save' => 'git_commit_sha',
-                ],
-            );
-        }
-        if ($this->saved_outputs->get('git_commit_sha') && ! $this->rollback) {
-            $this->commit = $this->saved_outputs->get('git_commit_sha')->before("\t");
+        $settings = GitCheckout::for($this->application)->settings([
+            'pull_request_id' => $this->pull_request_id,
+            'git_type' => $this->git_type,
+            'resolve' => $lsRemoteRef,
+        ]);
+        $this->branch = $settings['branch'];
+        $this->saved_outputs->forget('git_commit_sha');
+        $this->run_git_checkout($settings, GitCheckout::resolveCommand($this->deployment_uuid), 'git_commit_sha');
+        $resolved = GitCheckout::resolvedCommit((string) $this->saved_outputs->get('git_commit_sha'));
+        if ($resolved && ! $this->rollback) {
+            // A commit chosen for the application is what it deploys (and what the deployment records).
+            $pinned = $this->pull_request_id === 0 ? trim((string) $this->application->git_commit_sha) : '';
+            $this->commit = ($pinned !== '' && strtoupper($pinned) !== 'HEAD') ? $pinned : $resolved;
             $this->application_deployment_queue->commit = $this->commit;
             $this->application_deployment_queue->save();
         }
@@ -1737,18 +1714,18 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
     private function clone_repository()
     {
-        $importCommands = $this->generate_git_import_commands();
+        $settings = GitCheckout::for($this->application)->settings([
+            'commit' => $this->commit,
+            'pull_request_id' => $this->pull_request_id,
+            'git_type' => $this->git_type,
+        ]);
+        $this->branch = $settings['branch'];
         $this->application_deployment_queue->addLogEntry("\n----------------------------------------");
-        $this->application_deployment_queue->addLogEntry("Importing {$this->customRepository}:{$this->application->git_branch} (commit sha {$this->application->git_commit_sha}) to {$this->basedir}.");
+        $this->application_deployment_queue->addLogEntry("Importing {$this->customRepository}:{$this->application->git_branch} (commit {$this->commit}) to {$this->basedir}.");
         if ($this->pull_request_id !== 0) {
             $this->application_deployment_queue->addLogEntry("Checking out tag pull/{$this->pull_request_id}/head.");
         }
-        $this->execute_remote_command(
-            [
-                $importCommands,
-                'hidden' => true,
-            ]
-        );
+        $this->run_git_checkout($settings, GitCheckout::checkoutCommand($this->deployment_uuid, $this->basedir));
         $this->create_workdir();
         $this->execute_remote_command(
             [
@@ -1766,16 +1743,36 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
     }
 
-    private function generate_git_import_commands()
+    /**
+     * Runs the checkout script in the helper: its files go in by SCP (never in a logged command),
+     * the credentials are deleted right after, and the host keys trusted on first use are kept.
+     *
+     * @param  array{config: array<string, string>, secrets: array<string, string>}  $settings
+     */
+    private function run_git_checkout(array $settings, string $command, ?string $save = null): void
     {
-        ['commands' => $commands, 'branch' => $this->branch, 'fullRepoUrl' => $this->fullRepoUrl] = $this->application->generateGitImportCommands(
-            deployment_uuid: $this->deployment_uuid,
-            pull_request_id: $this->pull_request_id,
-            git_type: $this->git_type,
-            commit: $this->commit
-        );
+        $checkout = GitCheckout::for($this->application);
+        $checkout->install($this->server, $this->deployment_uuid, $settings);
+        try {
+            $this->execute_remote_command(array_filter([$command, 'save' => $save]));
+        } finally {
+            instant_remote_process([GitCheckout::forgetCredentialsCommand($this->deployment_uuid)], $this->server, false);
+            foreach ($checkout->rememberFrom($this->server, $this->deployment_uuid) as $key) {
+                $this->application_deployment_queue->addLogEntry("Trusted the SSH host key of {$key['host']} on first use ({$key['type']} {$key['fingerprint']}). Deployments of this application refuse this host if its key changes.");
+            }
+        }
+    }
 
-        return $commands;
+    /** The Docker Compose file of the commit being deployed, from its checkout. */
+    private function load_compose_file_from_checkout(): void
+    {
+        $path = rtrim($this->workdir, '/').'/'.ltrim((string) $this->docker_compose_location, '/');
+        $encoded = instant_remote_process([GitCheckout::readCommand($this->deployment_uuid, $path)], $this->server, false);
+        $content = is_string($encoded) && $encoded !== '' ? base64_decode($encoded, true) : false;
+        if ($content === false || trim($content) === '') {
+            throw new RuntimeException("Docker Compose file not found at: {$this->application->base_directory}{$this->docker_compose_location} (commit {$this->commit}). Check if you used the right extension (.yaml or .yml) in the compose file name.");
+        }
+        $this->application->applyComposeFile($content);
     }
 
     private function cleanup_git()
@@ -2710,9 +2707,11 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
     {
         try {
             $timeout = isDev() ? 1 : 30;
+            $name = escapeshellarg($containerName);
+            // Nothing to stop on a first deployment: no "No such container" errors.
             $this->execute_remote_command(
-                ["docker stop --time=$timeout $containerName", 'hidden' => true, 'ignore_errors' => true],
-                ["docker rm -f $containerName", 'hidden' => true, 'ignore_errors' => true]
+                ["docker container inspect $name >/dev/null 2>&1 && docker stop --time=$timeout $name >/dev/null || true", 'hidden' => true, 'ignore_errors' => true],
+                ["docker container inspect $name >/dev/null 2>&1 && docker rm -f $name >/dev/null || true", 'hidden' => true, 'ignore_errors' => true]
             );
         } catch (Exception $error) {
             $this->application_deployment_queue->addLogEntry("Error stopping container $containerName: ".$error->getMessage(), 'stderr');

@@ -92,7 +92,7 @@ trait SshRetryable
                 $lastErrorMessage = $e->getMessage();
 
                 // Check if it's retryable and not the last attempt
-                if ($this->isRetryableSshError($lastErrorMessage) && $attempt < $maxRetries - 1) {
+                if (! $e instanceof \App\Exceptions\RemoteCommandFailed && $this->isRetryableSshError($lastErrorMessage) && $attempt < $maxRetries - 1) {
                     $delay = $this->calculateRetryDelay($attempt);
 
                     // Track SSH retry event in Sentry

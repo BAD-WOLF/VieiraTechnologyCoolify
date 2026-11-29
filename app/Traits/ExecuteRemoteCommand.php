@@ -106,8 +106,8 @@ trait ExecuteRemoteCommand
                 } catch (\RuntimeException $e) {
                     $lastError = $e;
                     $errorMessage = $e->getMessage();
-                    // Only retry if it's an SSH connection error and we haven't exhausted retries
-                    if ($this->isRetryableSshError($errorMessage) && $attempt < $maxRetries - 1) {
+                    // Only retry if it's an SSH connection error (not a command that ran and failed) and we haven't exhausted retries
+                    if (! $e instanceof \App\Exceptions\RemoteCommandFailed && $this->isRetryableSshError($errorMessage) && $attempt < $maxRetries - 1) {
                         $attempt++;
                         $delay = $this->calculateRetryDelay($attempt - 1);
 
@@ -221,7 +221,8 @@ trait ExecuteRemoteCommand
             if (! $ignore_errors) {
                 // Don't immediately set to FAILED - let the retry logic handle it
                 // This prevents premature status changes during retryable SSH errors
-                throw new \RuntimeException($process_result->errorOutput());
+                throw \App\Exceptions\RemoteCommandFailed::unlessSshFailed($process_result->errorOutput(), $process_result->exitCode())
+                    ?? new \RuntimeException($process_result->errorOutput(), (int) $process_result->exitCode());
             }
         }
     }

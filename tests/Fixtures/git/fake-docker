@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Stand-in for the docker CLI in GitCheckoutServerTest: each container is a directory of
+# $FAKE_DOCKER_ROOT, and "exec" runs its command in a private mount namespace where /root and
+# /artifacts are those of the container (needs root, like Docker). Only the calls
+# the Git checkout makes are understood; anything else fails loudly.
+set -u
+root=${FAKE_DOCKER_ROOT:?FAKE_DOCKER_ROOT is not set}
+printf '%s\n' "$*" >>"$root/calls.log"
+
+container_dir() { printf '%s/containers/%s' "$root" "$1"; }
+
+case "${1:-}" in
+run)
+    shift
+    name=''
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --name) name=$2; shift 2 ;;
+        --entrypoint) shift 2 ;;
+        -d | --rm) shift ;;
+        *) break ;;
+        esac
+    done
+    [ -n "$name" ] || { echo 'fake docker: run without --name' >&2; exit 2; }
+    dir=$(container_dir "$name")
+    [ -e "$dir" ] && { echo "fake docker: Conflict. The container name \"/$name\" is already in use" >&2; exit 125; }
+    mkdir -p "$dir/root" "$dir/artifacts" && echo "$name"
+    ;;
+cp)
+    [ "${2:-}" = - ] || { echo 'fake docker: only "docker cp - container:dir" is supported' >&2; exit 2; }
+    name=${3%%:*}
+    target=${3#*:}
+    dir=$(container_dir "$name")
+    [ -d "$dir" ] || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    mkdir -p "$dir$target" && tar -x --no-same-owner -C "$dir$target"
+    ;;
+exec)
+    name=$2
+    shift 2
+    dir=$(container_dir "$name")
+    [ -d "$dir" ] || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    [ "${1:-}" = bash ] && [ "${2:-}" = -c ] || { echo 'fake docker: only "exec container bash -c command"' >&2; exit 2; }
+    # shellcheck disable=SC2016 # expanded by the inner bash
+    exec unshare -m --propagation private bash -c '
+        mount --bind "$1/root" /root && mount --bind "$1/artifacts" /artifacts || exit 125
+        cd /root && HOME=/root exec bash -c "$2"' _ "$dir" "$3"
+    ;;
+container)
+    [ "${2:-}" = inspect ] && [ -d "$(container_dir "${3:-}")" ]
+    ;;
+rm)
+    [ "${2:-}" = -f ] || exit 2
+    rm -rf -- "$(container_dir "$3")"
+    ;;
+*)
+    echo "fake docker: unsupported command: $*" >&2
+    exit 2
+    ;;
+esac

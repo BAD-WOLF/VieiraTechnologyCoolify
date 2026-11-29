@@ -19,7 +19,6 @@ use RuntimeException;
 use Spatie\Activitylog\Models\Activity;
 use Spatie\Url\Url;
 use Symfony\Component\Yaml\Yaml;
-use Visus\Cuid2\Cuid2;
 
 #[OA\Schema(
     description: 'Application model',
@@ -1412,117 +1411,68 @@ class Application extends BaseModel
         if ($isInit && $this->docker_compose_raw) {
             return;
         }
-        $uuid = new Cuid2;
-        ['commands' => $cloneCommand] = $this->generateGitImportCommands(deployment_uuid: $uuid, only_checkout: true, exec_in_docker: false, custom_base_dir: '.');
         $workdir = rtrim($this->base_directory, '/');
         $composeFile = $this->docker_compose_location;
-        $fileList = collect([".$workdir$composeFile"]);
-        $gitRemoteStatus = $this->getGitRemoteStatus(deployment_uuid: $uuid);
-        if (! $gitRemoteStatus['is_accessible']) {
-            throw new \RuntimeException("Failed to read Git source:\n\n{$gitRemoteStatus['error']}");
-        }
-        $getGitVersion = instant_remote_process(['git --version'], $this->destination->server, false);
-        $gitVersion = str($getGitVersion)->explode(' ')->last();
-
-        if (version_compare($gitVersion, '2.35.1', '<')) {
-            $fileList = $fileList->map(function ($file) {
-                $parts = explode('/', trim($file, '.'));
-                $paths = collect();
-                $currentPath = '';
-                foreach ($parts as $part) {
-                    $currentPath .= ($currentPath ? '/' : '').$part;
-                    if (str($currentPath)->isNotEmpty()) {
-                        $paths->push($currentPath);
-                    }
-                }
-
-                return $paths;
-            })->flatten()->unique()->values();
-            $commands = collect([
-                "rm -rf /tmp/{$uuid}",
-                "mkdir -p /tmp/{$uuid}",
-                "cd /tmp/{$uuid}",
-                $cloneCommand,
-                'git sparse-checkout init',
-                "git sparse-checkout set {$fileList->implode(' ')}",
-                'git read-tree -mu HEAD',
-                "cat .$workdir$composeFile",
-            ]);
-        } else {
-            $commands = collect([
-                "rm -rf /tmp/{$uuid}",
-                "mkdir -p /tmp/{$uuid}",
-                "cd /tmp/{$uuid}",
-                $cloneCommand,
-                'git sparse-checkout init --cone',
-                "git sparse-checkout set {$fileList->implode(' ')}",
-                'git read-tree -mu HEAD',
-                "cat .$workdir$composeFile",
-            ]);
-        }
         try {
-            $composeFileContent = instant_remote_process($commands, $this->destination->server);
-        } catch (\Exception $e) {
-            if (str($e->getMessage())->contains('No such file')) {
-                throw new \RuntimeException("Docker Compose file not found at: $workdir$composeFile<br><br>Check if you used the right extension (.yaml or .yml) in the compose file name.");
-            }
-            if (str($e->getMessage())->contains('fatal: repository') && str($e->getMessage())->contains('does not exist')) {
-                if ($this->deploymentType() === 'deploy_key') {
-                    throw new \RuntimeException('Your deploy key does not have access to the repository. Please check your deploy key and try again.');
-                }
-                throw new \RuntimeException('Repository does not exist. Please check your repository URL and try again.');
-            }
-            throw new \RuntimeException($e->getMessage());
+            // Only this file, at the tip of the branch, in a short-lived helper container: the same
+            // transport, credentials and SSH host keys as the deployments.
+            $composeFileContent = \App\Services\Platform\GitCheckout::for($this)->readFile($this->destination->server, $workdir.$composeFile);
         } finally {
             $this->docker_compose_location = $initialDockerComposeLocation;
             $this->save();
-            $commands = collect([
-                "rm -rf /tmp/{$uuid}",
-            ]);
-            instant_remote_process($commands, $this->destination->server, false);
         }
-        if ($composeFileContent) {
-            $this->docker_compose_raw = $composeFileContent;
-            $this->save();
-            $parsedServices = $this->parse();
-            if ($this->docker_compose_domains) {
-                $decoded = json_decode($this->docker_compose_domains, true);
-                $json = collect(is_array($decoded) ? $decoded : []);
-                $normalized = collect();
-                foreach ($json as $key => $value) {
-                    $normalizedKey = (string) str($key)->replace('-', '_')->replace('.', '_');
-                    $normalized->put($normalizedKey, $value);
-                }
-                $json = $normalized;
-                $services = collect(data_get($parsedServices, 'services', []));
-                foreach ($services as $name => $service) {
-                    if (str($name)->contains('-') || str($name)->contains('.')) {
-                        $replacedName = str($name)->replace('-', '_')->replace('.', '_');
-                        $services->put((string) $replacedName, $service);
-                        $services->forget((string) $name);
-                    }
-                }
-                $names = collect($services)->keys()->toArray();
-                $jsonNames = $json->keys()->toArray();
-                $diff = array_diff($jsonNames, $names);
-                $json = $json->filter(function ($value, $key) use ($diff) {
-                    return ! in_array($key, $diff);
-                });
-                if ($json) {
-                    $this->docker_compose_domains = json_encode($json);
-                } else {
-                    $this->docker_compose_domains = null;
-                }
-                $this->save();
-            }
-
-            return [
-                'parsedServices' => $parsedServices,
-                'initialDockerComposeLocation' => $this->docker_compose_location,
-            ];
-        } else {
+        if (! $composeFileContent) {
             throw new \RuntimeException("Docker Compose file not found at: $workdir$composeFile<br><br>Check if you used the right extension (.yaml or .yml) in the compose file name.");
         }
+
+        return $this->applyComposeFile($composeFileContent);
+    }
+
+    /**
+     * Uses $composeFileContent as the Docker Compose file of the application.
+     *
+     * @return array{parsedServices: mixed, initialDockerComposeLocation: ?string}
+     */
+    public function applyComposeFile(string $composeFileContent): array
+    {
+        $this->docker_compose_raw = $composeFileContent;
+        $this->save();
+        $parsedServices = $this->parse();
+        if ($this->docker_compose_domains) {
+            $decoded = json_decode($this->docker_compose_domains, true);
+            $json = collect(is_array($decoded) ? $decoded : []);
+            $normalized = collect();
+            foreach ($json as $key => $value) {
+                $normalizedKey = (string) str($key)->replace('-', '_')->replace('.', '_');
+                $normalized->put($normalizedKey, $value);
+            }
+            $json = $normalized;
+            $services = collect(data_get($parsedServices, 'services', []));
+            foreach ($services as $name => $service) {
+                if (str($name)->contains('-') || str($name)->contains('.')) {
+                    $replacedName = str($name)->replace('-', '_')->replace('.', '_');
+                    $services->put((string) $replacedName, $service);
+                    $services->forget((string) $name);
+                }
+            }
+            $names = collect($services)->keys()->toArray();
+            $jsonNames = $json->keys()->toArray();
+            $diff = array_diff($jsonNames, $names);
+            $json = $json->filter(function ($value, $key) use ($diff) {
+                return ! in_array($key, $diff);
+            });
+            if ($json) {
+                $this->docker_compose_domains = json_encode($json);
+            } else {
+                $this->docker_compose_domains = null;
+            }
+            $this->save();
+        }
+
+        return [
+            'parsedServices' => $parsedServices,
+            'initialDockerComposeLocation' => $this->docker_compose_location,
+        ];
     }
 
     public function parseContainerLabels(?ApplicationPreview $preview = null)

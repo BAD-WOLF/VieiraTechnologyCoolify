@@ -101,6 +101,11 @@ function instant_remote_process_with_timeout(Collection|array $command, Server $
             $exitCode = $process->exitCode();
 
             if ($exitCode !== 0) {
+                // The command ran and failed: not an SSH failure to retry.
+                $failed = \App\Exceptions\RemoteCommandFailed::unlessSshFailed(trim($process->errorOutput()) ?: "Command failed with exit code: $exitCode", $exitCode);
+                if ($failed) {
+                    throw $failed;
+                }
                 excludeCertainErrors($process->errorOutput(), $exitCode);
             }
 
@@ -136,6 +141,11 @@ function instant_remote_process(Collection|array $command, Server $server, bool 
             $exitCode = $process->exitCode();
 
             if ($exitCode !== 0) {
+                // The command ran and failed: not an SSH failure to retry.
+                $failed = \App\Exceptions\RemoteCommandFailed::unlessSshFailed(trim($process->errorOutput()) ?: "Command failed with exit code: $exitCode", $exitCode);
+                if ($failed) {
+                    throw $failed;
+                }
                 excludeCertainErrors($process->errorOutput(), $exitCode);
             }
 
