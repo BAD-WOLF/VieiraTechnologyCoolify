@@ -60,8 +60,13 @@ it('puts every tenant container in the tenant slice and keeps the policy idempot
     $second = (new TenantContainerPolicy(isolationContext(42)))->apply($first)['compose'];
     expect($second['services']['web']['cgroup_parent'])->toBe('tenant-42.slice');
 
+    expect((new TenantContainerPolicy(isolationContext(42)))->apply($first)['notices'])->toBe([]);
+
+    // The slice of another tenant is left out: the container goes into its own.
     $foreign = ['services' => ['web' => ['image' => 'nginx:alpine', 'cgroup_parent' => 'tenant-7.slice']]];
-    expect(fn () => (new TenantContainerPolicy(isolationContext(42)))->apply($foreign))->toThrow(\App\Exceptions\PlatformPolicyViolation::class);
+    $result = (new TenantContainerPolicy(isolationContext(42)))->apply($foreign);
+    expect($result['compose']['services']['web']['cgroup_parent'])->toBe('tenant-42.slice')
+        ->and(implode(' ', $result['notices']))->toContain('custom cgroup parent is not available on the platform');
 });
 
 it('sandboxes the shared nodes and keeps the native runtime on dedicated VMs', function () {
@@ -75,7 +80,10 @@ it('sandboxes the shared nodes and keeps the native runtime on dedicated VMs', f
     $context->dedicatedNode = true;
     $dedicated = (new TenantContainerPolicy($context))->apply($compose)['compose'];
     expect($dedicated['services']['web'])->not->toHaveKey('runtime');
-    expect(fn () => (new TenantContainerPolicy($context))->apply($shared))->toThrow(\App\Exceptions\PlatformPolicyViolation::class);
+    // The sandbox of the shared nodes is not the runtime of a dedicated VM: it is left out there.
+    $moved = (new TenantContainerPolicy($context))->apply($shared);
+    expect($moved['compose']['services']['web'])->not->toHaveKey('runtime')
+        ->and(implode(' ', $moved['notices']))->toContain('the runtime "runsc" is not available');
 });
 
 it('turns the plan into node limits for the whole tenant', function () {

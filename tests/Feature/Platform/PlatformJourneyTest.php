@@ -18,10 +18,13 @@ use App\Models\Service;
 use App\Models\StandaloneDocker;
 use App\Models\Team;
 use App\Models\User;
+use App\Services\Platform\ComposeRepair;
 use App\Services\Platform\DomainPolicy;
+use App\Services\Platform\HardeningContext;
 use App\Services\Platform\PlatformBilling;
 use App\Services\Platform\PlatformGate;
 use App\Services\Platform\ServiceTemplates;
+use App\Services\Platform\TenantContainerPolicy;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
@@ -619,4 +622,39 @@ it('deploys a Docker Compose project as kept in its repository on the cheapest p
         ->and(collect($deployment->fresh()->logs ? json_decode($deployment->fresh()->logs, true) : [])->pluck('output')->implode("\n"))
         ->toContain('host ports (9000:9001) are not published on the platform')
         ->toContain('Service "php-fpm" mounts a directory of the project that is not kept on the server');
+});
+
+it('deploys a stack with a network and a volume named for its own server, scoped to the application', function () {
+    $world = journeyWorld();
+    $application = Application::create([
+        'name' => 'stack', 'git_repository' => 'https://github.com/owner/stack', 'git_branch' => 'develop', 'build_pack' => 'dockercompose',
+        'docker_compose_location' => '/compose.yaml', 'ports_exposes' => '8000',
+        'environment_id' => $world['environment']->id, 'destination_id' => $world['destination']->id, 'destination_type' => StandaloneDocker::class,
+    ]);
+    $application->docker_compose_raw = file_get_contents(base_path('tests/Fixtures/platform/named-network-stack.docker-compose.yml'));
+    $application->save();
+    $application->parse();
+    $deployment = ApplicationDeploymentQueue::create([
+        'application_id' => $application->id, 'deployment_uuid' => (string) new Cuid2, 'pull_request_id' => 0,
+        'status' => 'in_progress', 'server_id' => $world['node']->id, 'application_name' => $application->name,
+    ]);
+    $uuid = $application->uuid;
+
+    // The container names of the file stay names of the services on the networks of the stack.
+    [$parsed, $kept] = ComposeRepair::keepContainerNames(Yaml::parse((string) $application->docker_compose_raw), Yaml::parse((string) $application->fresh()->docker_compose), $uuid);
+    expect($parsed['services']['database']['networks'])->toBe(['stack' => ['aliases' => ['stack_psql_database']], $uuid => ['aliases' => ['stack_psql_database']]])
+        ->and($kept)->toHaveCount(2);
+
+    // Blocked before ("Network name "stack_network" must contain the resource UUID. | Volume "database_volume" must belong to this resource.").
+    $compose = PlatformGate::harden($application->fresh(), $parsed, $world['node']->id);
+    $log = collect(json_decode((string) $deployment->fresh()->logs, true))->pluck('output')->implode("\n");
+
+    expect($compose['networks']['stack'])->toMatchArray(['name' => "{$uuid}_stack"])
+        ->and($compose['volumes'])->not->toHaveKey('database_volume')
+        ->and($compose['services']['database']['volumes'])->toBe(["{$uuid}_database-volume:/var/lib/postgresql/data:rw"])
+        ->and(collect($compose['services'])->every(fn (array $service) => str_contains($service['container_name'], $uuid)))->toBeTrue()
+        // Docker Compose on the node is given exactly what the platform checked: nothing is blocked.
+        ->and(fn () => (new TenantContainerPolicy(HardeningContext::for($application->fresh())))->apply($compose))->not->toThrow(PlatformPolicyViolation::class)
+        ->and($log)->toContain('Fixed automatically: network "stack" is named "stack_network" in the Docker Compose file; on the platform it is named after the application, "'.$uuid.'_stack"')
+        ->and($log)->toContain('host ports (8000:8000) are not published on the platform');
 });

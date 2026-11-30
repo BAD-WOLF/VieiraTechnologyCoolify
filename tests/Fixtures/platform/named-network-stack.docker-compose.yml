@@ -1,0 +1,46 @@
+# A stack written for its own server (shaped like BAD-WOLF/StreamVibe): a network and a volume
+# with names of their own, container names, published ports.
+services:
+  database:
+    container_name: stack_psql_database
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: example
+      POSTGRES_USER: app
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "app", "-U", "app"]
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - database_volume:/var/lib/postgresql/data:rw
+    networks:
+      - stack
+  app:
+    container_name: stack_app
+    image: php:8.3-fpm-alpine
+    ports:
+      - "8000:8000"
+    depends_on:
+      database:
+        condition: service_healthy
+    networks:
+      - stack
+  mailer:
+    container_name: mailer
+    image: axllent/mailpit
+    ports:
+      - "1025"
+      - "8025"
+    networks:
+      - stack
+
+volumes:
+  database_volume:
+    name: stack_database_volume
+
+networks:
+  stack:
+    name: stack_network
+    driver: bridge

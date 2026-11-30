@@ -107,7 +107,9 @@ it('removes the domain a preview has for a service that does not speak HTTP, nev
 
     expect(json_decode($preview->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://7.web.test']])
         ->and(json_decode($application->fresh()->docker_compose_domains, true))->toHaveKeys(['php_fpm', 'nginx'])
-        ->and(previewJobLog($job))->toContain('Removed the domains of services that do not speak HTTP (set them again if a probe was wrong): php-fpm: http://7.app.test.');
+        ->and(previewJobLog($job))->toContain('Fixed automatically: removed the domains of services that do not speak HTTP: php-fpm: http://7.app.test. If a probe was wrong, "Route it again" next to the service, in Domains, gives the domain back.')
+        // "Route it again" gives back the domain of the application, never one of a preview.
+        ->and(ServiceProtocols::of($application->fresh()))->toBe([]);
 });
 
 it('removes the domain the application has for a service that does not speak HTTP in its main deployment', function () {
@@ -116,7 +118,16 @@ it('removes the domain the application has for a service that does not speak HTT
 
     previewJobCall($job, 'remove_compose_domains', ['php-fpm']);
 
-    expect(json_decode($application->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.test']]);
+    expect(json_decode($application->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.test']])
+        ->and(ServiceProtocols::of($application->fresh())['php-fpm']['removed_domain'] ?? null)->toBe('http://app.test');
+});
+
+it('routes the services of a preview that the user routes again, whatever the main deployment found', function () {
+    ['job' => $job, 'application' => $application] = previewJobWorld(7);
+    ServiceProtocols::remember($application, ['php-fpm' => ['protocol' => 'fastcgi', 'port' => 9000, 'detail' => '']], 'abc');
+    ServiceProtocols::routeAgain($application, 'php-fpm');
+
+    expect(previewJobCall($job, 'services_without_http', ['php-fpm-pr-7', 'nginx-pr-7']))->toBe([]);
 });
 
 it('records what a preview mounts inside the directory of the application, across its deployments', function () {

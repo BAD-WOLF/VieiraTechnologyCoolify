@@ -3,7 +3,8 @@
 /*
  * resources/scripts/probe-service.sh against real servers: an HTTP server with virtual hosts
  * (nginx), a FastCGI server (php-fpm), HTTPS, servers that speak first or answer something else,
- * a server that says nothing and a closed port. What it tells depends only on the answers.
+ * slow HTTP servers, a server that says nothing and a closed port. What it tells depends only on
+ * the answers, with the commands of the system and with those of BusyBox (the helper image).
  */
 
 use Illuminate\Support\Facades\File;
@@ -33,12 +34,33 @@ function probeArea(): string
     return $directory;
 }
 
-function probe(int $port, string ...$hosts): string
+/** @param  ?string  $tools  a directory of commands that come first (BusyBox, as in the helper image) */
+function probeWith(?string $tools, int $port, string ...$hosts): string
 {
-    $process = new Process(['bash', base_path('resources/scripts/probe-service.sh'), '127.0.0.1', (string) $port, ...$hosts], null, ['PROBE_TIMEOUT' => '3']);
-    $process->setTimeout(60)->run();
+    $environment = ['PROBE_TIMEOUT' => '2', 'PROBE_HTTP_TIMEOUT' => '3'];
+    if ($tools !== null) {
+        $environment['PATH'] = $tools.':'.getenv('PATH');
+    }
+    $process = new Process(['bash', base_path('resources/scripts/probe-service.sh'), '127.0.0.1', (string) $port, ...$hosts], null, $environment);
+    $process->setTimeout(90)->run();
 
     return trim($process->getOutput());
+}
+
+/**
+ * The commands of BusyBox in place of those of the system, as on Alpine (the helper image): bash
+ * and curl stay, as the image installs them.
+ */
+function busyboxTools(): ?string
+{
+    if ((new Process(['sh', '-c', 'command -v busybox']))->run() !== 0) {
+        return null;
+    }
+    $directory = probeArea().'/bin';
+    File::ensureDirectoryExists($directory);
+    (new Process(['busybox', '--install', '-s', $directory]))->mustRun();
+
+    return $directory;
 }
 
 function probeFreePort(): int
@@ -63,11 +85,15 @@ function waitForPort(int $port): void
     throw new RuntimeException("Nothing listens on port $port.");
 }
 
-it('tells the servers that are not HTTP apart, by what they answer', function () {
-    foreach (['python3', 'openssl', 'curl', 'timeout', 'od'] as $binary) {
+it('tells the servers that are not HTTP apart, by what they answer', function (string $toolset) {
+    foreach (['python3', 'openssl', 'curl', 'timeout', 'od', 'dd'] as $binary) {
         if ((new Process(['sh', '-c', "command -v $binary"]))->run() !== 0) {
             $this->markTestSkipped("$binary is not installed.");
         }
+    }
+    $tools = null;
+    if ($toolset === 'busybox') {
+        $tools = busyboxTools() ?? $this->markTestSkipped('busybox is not installed.');
     }
     $area = probeArea();
     (new Process(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost', '-keyout', "$area/key.pem", '-out', "$area/cert.pem"]))->mustRun();
@@ -79,18 +105,30 @@ it('tells the servers that are not HTTP apart, by what they answer', function ()
     }
     $ports = json_decode((string) file_get_contents("$area/ports.json"), true);
 
-    expect(probe($ports['https']))->toBe('protocol https')
-        ->and(probe($ports['banner']))->toBe('protocol tcp 220 mail.example ESMTP ready..')
-        ->and(probe($ports['error']))->toBe("protocol tcp -ERR unknown command 'GET'..")
-        ->and(probe($ports['silent']))->toBe('protocol silent')
-        ->and(probe($ports['closed']))->toBe('protocol closed');
-});
+    expect(probeWith($tools, $ports['https']))->toBe('protocol https')
+        ->and(probeWith($tools, $ports['banner']))->toBe('protocol tcp 220 mail.example ESMTP ready..')
+        ->and(probeWith($tools, $ports['error']))->toBe("protocol tcp -ERR unknown command 'GET'..")
+        ->and(probeWith($tools, $ports['binary']))->toBe('protocol tcp '.str_repeat('.', 48))
+        // A TLS server that turns away the HTTP request with an alert.
+        ->and(probeWith($tools, $ports['tls']))->toBe('protocol https')
+        ->and(probeWith($tools, $ports['silent']))->toBe('protocol silent')
+        ->and(probeWith($tools, $ports['closed']))->toBe('protocol closed')
+        // An HTTP server is HTTP however slowly it answers: slower than curl waits on its first
+        // request (an application warming up), it still answers the HTTP request sent after.
+        ->and(probeWith($tools, $ports['slow'], 'app.example.com'))->toBe("protocol http\nstatus app.example.com 200")
+        ->and(probeWith($tools, $ports['warming'], 'app.example.com'))->toBe("protocol http\nstatus app.example.com 200");
+})->with([
+    'the commands of the system' => 'system',
+    // Its tr has no [:print:] and its timeout only stops the process it started.
+    'the commands of BusyBox, as in the helper image' => 'busybox',
+]);
 
-it('tells FastCGI from HTTP, without running any script', function () {
+it('tells FastCGI from HTTP, without running any script', function (string $toolset) {
     $fpm = collect(glob('/usr/sbin/php-fpm*'))->first();
     if (! $fpm) {
         $this->markTestSkipped('php-fpm is not installed.');
     }
+    $tools = $toolset === 'busybox' ? (busyboxTools() ?? $this->markTestSkipped('busybox is not installed.')) : null;
     $area = probeArea();
     $port = probeFreePort();
     file_put_contents("$area/fpm.conf", implode("\n", [
@@ -101,13 +139,14 @@ it('tells FastCGI from HTTP, without running any script', function () {
     $GLOBALS['probePidFiles'][] = "$area/fpm.pid";
     waitForPort($port);
 
-    expect(probe($port, 'app.example.com'))->toBe('protocol fastcgi');
-});
+    expect(probeWith($tools, $port, 'app.example.com'))->toBe('protocol fastcgi');
+})->with(['the commands of the system' => 'system', 'the commands of BusyBox' => 'busybox']);
 
-it('tells which Host names an HTTP server answers for', function () {
+it('tells which Host names an HTTP server answers for', function (string $toolset) {
     if ((new Process(['sh', '-c', 'command -v nginx']))->run() !== 0) {
         $this->markTestSkipped('nginx is not installed.');
     }
+    $tools = $toolset === 'busybox' ? (busyboxTools() ?? $this->markTestSkipped('busybox is not installed.')) : null;
     $area = probeArea();
     $port = probeFreePort();
     $temp = implode(' ', array_map(fn ($name) => "{$name}_temp_path $area/$name;", ['client_body', 'proxy', 'fastcgi', 'uwsgi', 'scgi']));
@@ -119,7 +158,7 @@ it('tells which Host names an HTTP server answers for', function () {
     $GLOBALS['probePidFiles'][] = "$area/nginx.pid";
     waitForPort($port);
 
-    expect(probe($port, 'app.example.com', 'localhost', 'web'))->toBe(implode("\n", [
+    expect(probeWith($tools, $port, 'app.example.com', 'localhost', 'web'))->toBe(implode("\n", [
         'protocol http', 'status app.example.com 404', 'status localhost 200', 'status web 404',
     ]));
-});
+})->with(['the commands of the system' => 'system', 'the commands of BusyBox' => 'busybox']);

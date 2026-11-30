@@ -16,14 +16,14 @@ use App\Exceptions\PlatformPolicyViolation;
  */
 class TenantContainerPolicy
 {
-    private const ALLOWED_TOP_LEVEL_KEYS = ['services', 'networks', 'volumes', 'configs', 'secrets', 'name', 'version'];
+    public const ALLOWED_TOP_LEVEL_KEYS = ['services', 'networks', 'volumes', 'configs', 'secrets', 'name', 'version'];
 
     /**
      * Service keys accepted as-is or controlled below. Anything else is rejected, so future
      * compose features (provider services, API socket injection, ...) are denied by default.
      */
-    private const ALLOWED_SERVICE_KEYS = [
-        'image', 'build', 'command', 'entrypoint', 'environment', 'env_file', 'labels', 'label_file', 'container_name',
+    public const ALLOWED_SERVICE_KEYS = [
+        'image', 'build', 'extends', 'command', 'entrypoint', 'environment', 'env_file', 'labels', 'label_file', 'container_name',
         'depends_on', 'expose', 'healthcheck', 'hostname', 'domainname', 'init', 'links', 'logging', 'networks', 'restart',
         'stop_grace_period', 'stop_signal', 'tmpfs', 'user', 'group_add', 'volumes', 'working_dir', 'deploy', 'mem_limit',
         'memswap_limit', 'mem_reservation', 'mem_swappiness', 'cpus', 'pids_limit', 'ulimits', 'shm_size', 'extra_hosts',
@@ -40,7 +40,7 @@ class TenantContainerPolicy
      *
      * @var array<string, string>
      */
-    private const FORBIDDEN_SERVICE_KEYS = [
+    public const FORBIDDEN_SERVICE_KEYS = [
         'privileged' => 'privileged mode',
         'devices' => 'host devices',
         'device_cgroup_rules' => 'device cgroup rules',
@@ -57,17 +57,19 @@ class TenantContainerPolicy
         'isolation' => 'isolation technology',
     ];
 
-    private const STRIPPED_SERVICE_KEYS = [
+    public const STRIPPED_SERVICE_KEYS = [
         'cpuset', 'cpu_shares', 'cpu_quota', 'cpu_period', 'cpu_count', 'cpu_percent', 'cpu_rt_runtime', 'cpu_rt_period',
         'develop', 'storage_opt', 'memswap_limit', 'mem_swappiness',
     ];
 
-    private const ALLOWED_BUILD_KEYS = [
+    public const ALLOWED_BUILD_KEYS = [
         'context', 'dockerfile', 'dockerfile_inline', 'args', 'target', 'labels', 'cache_from', 'cache_to', 'network',
         'extra_hosts', 'shm_size', 'ulimits', 'platforms', 'tags', 'no_cache', 'pull', 'secrets', 'additional_contexts',
     ];
 
-    private const NAMESPACED_SYSCTL_PREFIXES = ['net.', 'kernel.shm', 'kernel.msg', 'kernel.sem', 'fs.mqueue.'];
+    public const NAMESPACED_SYSCTL_PREFIXES = ['net.', 'kernel.shm', 'kernel.msg', 'kernel.sem', 'fs.mqueue.'];
+
+    public const ALLOWED_SECURITY_OPTIONS = ['no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true'];
 
     /**
      * @var array<int, string>
@@ -87,6 +89,9 @@ class TenantContainerPolicy
      */
     private bool $beforeParsing = false;
 
+    /** Whether what the stack asked for and the platform does not give is left out (ComposeRepair). */
+    private bool $narrowing = true;
+
     public function __construct(private HardeningContext $context) {}
 
     /**
@@ -100,6 +105,8 @@ class TenantContainerPolicy
     {
         $policy = new self($context ?? HardeningContext::forUnparsedCompose());
         $policy->beforeParsing = true;
+        // A template or a stack is refused when it needs what the platform does not give.
+        $policy->narrowing = false;
         try {
             $policy->apply($compose);
         } catch (PlatformPolicyViolation $violation) {
@@ -121,6 +128,10 @@ class TenantContainerPolicy
         $this->notices = [];
         $perContainer = [];
         $compose = convertToArray($compose);
+        // What the platform does not give, made what it gives: each change is a notice.
+        $repaired = (new ComposeRepair($this->context, $this->beforeParsing, $this->narrowing))->repair($compose);
+        $compose = $repaired['compose'];
+        $this->notices = $repaired['notices'];
         $serviceNames = array_keys((array) data_get($compose, 'services', []));
 
         foreach (array_keys($compose) as $key) {
@@ -232,6 +243,7 @@ class TenantContainerPolicy
         }
 
         $this->checkNamespaces($name, $service, $serviceNames);
+        $this->checkExtends($name, $service, $serviceNames);
         $this->checkCapabilities($name, $service);
         $this->checkSecurityOptions($name, $service);
         $this->checkSysctls($name, $service);
@@ -417,6 +429,30 @@ class TenantContainerPolicy
     }
 
     /**
+     * A service may extend another service of the same file (checked as any other); another file
+     * is not checked, so it can not be extended.
+     *
+     * @param  array<string, mixed>  $service
+     * @param  array<int, string>  $serviceNames
+     */
+    private function checkExtends(string $name, array $service, array $serviceNames): void
+    {
+        if (! array_key_exists('extends', $service)) {
+            return;
+        }
+        $extends = $service['extends'];
+        if (is_array($extends) && filled(data_get($extends, 'file'))) {
+            $this->violations[] = "Service \"{$name}\": extends a service of another file (".data_get($extends, 'file').'), which the platform can not check: put the service it extends in this Docker Compose file.';
+
+            return;
+        }
+        $base = is_array($extends) ? data_get($extends, 'service') : $extends;
+        if (! is_string($base) || ! in_array($base, $serviceNames, true)) {
+            $this->violations[] = "Service \"{$name}\": extends \"".(is_scalar($base) ? $base : '').'", which is not a service of this Docker Compose file.';
+        }
+    }
+
+    /**
      * @param  array<string, mixed>  $service
      */
     private function checkCapabilities(string $name, array $service): void
@@ -437,7 +473,7 @@ class TenantContainerPolicy
     {
         foreach ((array) data_get($service, 'security_opt', []) as $option) {
             $option = strtolower(str_replace(' ', '', (string) $option));
-            if (! in_array($option, ['no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true'], true)) {
+            if (! in_array($option, self::ALLOWED_SECURITY_OPTIONS, true)) {
                 $this->violations[] = "Service \"{$name}\": security option \"{$option}\" is not allowed.";
             }
         }

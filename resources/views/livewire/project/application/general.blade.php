@@ -47,12 +47,7 @@
                             <h3 class="pt-6">Domains</h3>
                             @foreach (data_get($parsedServices, 'services') as $serviceName => $service)
                                 @if ($notHttp = \App\Services\Platform\ServiceProtocols::notHttp($application, $serviceName))
-                                    <div class="text-sm" wire:key="not-http-{{ $serviceName }}">
-                                        <span class="font-bold">{{ $serviceName }}</span>: no domain. A deployment found
-                                        that port {{ $notHttp['port'] }} speaks {{ $notHttp['protocol'] }}, not HTTP, so a
-                                        proxy could only answer 502 there. The other services reach it at
-                                        {{ $serviceName }}:{{ $notHttp['port'] }}.
-                                    </div>
+                                    @include('platform.partials.compose-service-not-http')
                                 @elseif (!isDatabaseImage(data_get($service, 'image')))
                                     <div class="flex items-end gap-2">
                                         <x-forms.input
@@ -70,6 +65,7 @@
                                         label="Host sent to {{ $serviceName }} (optional)" placeholder="localhost"
                                         id="parsedServiceDomains.{{ str($serviceName)->replace('-', '_')->replace('.', '_') }}.upstream_host"
                                         x-bind:disabled="shouldDisable()"></x-forms.input>
+                                    @include('platform.partials.compose-service-notes')
                                 @endif
                             @endforeach
                         @endif

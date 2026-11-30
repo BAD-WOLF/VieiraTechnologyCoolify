@@ -65,6 +65,11 @@ jobs:
       - name: Prepare the application
         run: cp .env.development.example .env && php artisan key:generate
 
+      # The probe of the services runs in the helper image (Alpine): its tests also run it with
+      # the commands of BusyBox, and against nginx.
+      - name: Servers and commands of the probe tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends busybox nginx
+
       - name: Code style of the platform code
         run: >-
           vendor/bin/pint --test

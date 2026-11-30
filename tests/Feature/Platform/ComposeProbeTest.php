@@ -3,6 +3,9 @@
 /*
  * After "docker compose up", each port the proxy routes is probed for what it speaks. A container
  * runs before its server listens: a port that does not answer yet is probed again for a while.
+ * What the probes find is fixed in the same deployment, and said so: a service that does not
+ * speak HTTP (found twice) loses its domain and its route, an HTTP server that serves another name
+ * than its domain gets that name as its Host. What the user sets afterwards always wins.
  */
 
 use App\Models\InstanceSettings;
@@ -12,6 +15,7 @@ use Illuminate\Process\PendingProcess;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Symfony\Component\Yaml\Yaml;
 
 require_once __DIR__.'/Support/deployment.php';
 
@@ -43,7 +47,9 @@ function probedCompose(): array
 function probingServer(array $answers): Closure
 {
     $count = 0;
+    $GLOBALS['probedCommands'] = [];
     Process::fake(function (PendingProcess $process) use (&$count, $answers) {
+        $GLOBALS['probedCommands'][] = (string) $process->command;
         if (str_contains($process->command, 'probe-service.sh')) {
             return Process::result(output: $answers[min($count++, count($answers) - 1)]);
         }
@@ -58,6 +64,38 @@ function probingServer(array $answers): Closure
 
 const PROBED_CONTAINERS = [['service' => 'php-fpm', 'name' => 'php-fpm-1', 'state' => 'running']];
 
+/** A stack whose nginx the proxy routes (web.example.com), and that a worker depends on. */
+function webCompose(string $service = 'nginx'): array
+{
+    return ['services' => [
+        $service => ['image' => 'nginx', 'labels' => [
+            'traefik.enable=true',
+            "traefik.http.routers.http-0-app-{$service}.rule=Host(`web.example.com`) && PathPrefix(`/`)",
+            "traefik.http.services.http-0-app-{$service}.loadbalancer.server.port=80",
+        ]],
+        'worker' => ['image' => 'worker', 'depends_on' => [$service]],
+    ]];
+}
+
+/** The job as after "docker compose up -d": the deployment can start services again. */
+function startedJob(array $world): \App\Jobs\ApplicationDeploymentJob
+{
+    (fn () => [$this->compose_up = ['docker compose --project-name app up -d', false], $this->probe_interval = 0])->call($world['job']);
+
+    return $world['job'];
+}
+
+/** @return array<string, mixed> the Docker Compose file the deployment started last */
+function startedCompose(\App\Jobs\ApplicationDeploymentJob $job): array
+{
+    return Yaml::parse((string) base64_decode((string) previewJobState($job, 'docker_compose_base64')));
+}
+
+function ranUp(): bool
+{
+    return collect($GLOBALS['probedCommands'] ?? [])->contains(fn (string $command) => str_contains($command, 'docker compose --project-name app up -d'));
+}
+
 it('probes again a port that does not answer yet, until its server listens', function () {
     ['job' => $job, 'application' => $application] = previewJobWorld(0);
     (fn () => $this->probe_interval = 0)->call($job);
@@ -65,7 +103,8 @@ it('probes again a port that does not answer yet, until its server listens', fun
 
     previewJobCall($job, 'check_compose_routes', probedCompose(), PROBED_CONTAINERS);
 
-    expect($probes())->toBe(3)
+    // The third answers FastCGI, and a fourth confirms it.
+    expect($probes())->toBe(4)
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Service php-fpm speaks FastCGI on port 9001, not HTTP')))->toBeTrue()
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_contains($line, 'does not listen on port 9001')))->toBeFalse()
         ->and(ServiceProtocols::of($application->fresh())['php-fpm']['protocol'])->toBe('fastcgi');
@@ -89,4 +128,110 @@ it('tells a port that never answers once the servers had the time to start', fun
 
     expect($probes())->toBe(1)
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Service php-fpm does not listen on port 9001')))->toBeTrue();
+});
+
+it('keeps the domain of a service that answers otherwise when probed again', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['php_fpm' => ['domain' => 'http://php.example.com']])])->saveQuietly();
+    $probes = probingServer(['protocol tcp HTTP/1.1 200 OK', "protocol http\nstatus php.example.com 200\nstatus localhost 200\nstatus php-fpm 200"]);
+
+    previewJobCall($job, 'check_compose_routes', probedCompose(), PROBED_CONTAINERS);
+
+    expect($probes())->toBe(2)
+        ->and(previewJobLog($job))->toContain('Service php-fpm answered on port 9001 as tcp, then as http: only the last answer counts, and its domain stays.')
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['php_fpm' => ['domain' => 'http://php.example.com']])
+        ->and(ServiceProtocols::of($world['application']->fresh())['php-fpm']['protocol'])->toBe('http')
+        ->and(ranUp())->toBeFalse();
+});
+
+it('takes the domain and the route from a service found twice not to speak HTTP, in the same deployment', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['php_fpm' => ['domain' => 'http://php.example.com', 'upstream_host' => 'localhost']])])->saveQuietly();
+    $compose = probedCompose();
+    $compose['services']['nginx'] = ['image' => 'nginx', 'depends_on' => ['php-fpm']];
+    probingServer(['protocol fastcgi']);
+
+    previewJobCall($job, 'check_compose_routes', $compose, PROBED_CONTAINERS);
+
+    expect(startedCompose($job)['services']['php-fpm']['labels'])->toBe([])
+        ->and(ranUp())->toBeTrue()
+        // What else the user set for it stays; the domain is kept for "Route it again".
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['php_fpm' => ['upstream_host' => 'localhost']])
+        ->and(ServiceProtocols::of($world['application']->fresh())['php-fpm'])->toMatchArray(['protocol' => 'fastcgi', 'removed_domain' => 'http://php.example.com'])
+        ->and(previewJobLog($job))->toContain('Fixed automatically: removed the domains of services that do not speak HTTP: php-fpm: http://php.example.com. If a probe was wrong, "Route it again" next to the service, in Domains, gives the domain back.')
+        ->and(previewJobLog($job))->toContain('Started php-fpm again without a route of the proxy.')
+        ->and(previewJobLog($job))->toContain('Restarted nginx, which depend on them, so they reach their new containers.');
+});
+
+it('keeps the domain of a service the user routes again, telling what its port answers', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['php_fpm' => ['domain' => 'http://php.example.com']])])->saveQuietly();
+    ServiceProtocols::remember($world['application'], ['php-fpm' => ['protocol' => 'fastcgi', 'port' => 9001, 'detail' => '']], 'abc');
+    ServiceProtocols::routeAgain($world['application'], 'php-fpm');
+    (fn () => $this->application->refresh())->call($job);
+    probingServer(['protocol fastcgi']);
+
+    expect(previewJobCall($job, 'services_without_http', ['php-fpm']))->toBe([]);
+    previewJobCall($job, 'check_compose_routes', probedCompose(), PROBED_CONTAINERS);
+
+    expect(ranUp())->toBeFalse()
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['php_fpm' => ['domain' => 'http://php.example.com']])
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_contains($line, 'It keeps its domain (php.example.com), as you route it again: remove the domain if the probe is right')))->toBeTrue()
+        ->and(ServiceProtocols::routedByUser($world['application']->fresh(), 'php-fpm'))->toBeTrue();
+});
+
+it('sends the Host its HTTP server serves to a service that serves none of the names of its domain, in the same deployment', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['nginx' => ['domain' => 'http://web.example.com']])])->saveQuietly();
+    probingServer(["protocol http\nstatus web.example.com 404\nstatus localhost 500\nstatus nginx 404"]);
+
+    previewJobCall($job, 'check_compose_routes', webCompose(), [['service' => 'nginx', 'name' => 'nginx-1', 'state' => 'running']]);
+    $middleware = 'hostrema-host-nginx-'.strtolower($world['application']->uuid);
+
+    expect(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.example.com', 'upstream_host' => 'localhost']])
+        ->and(ServiceProtocols::of($world['application']->fresh())['nginx'])->toMatchArray(['protocol' => 'http', 'upstream_host_set' => 'localhost'])
+        ->and(startedCompose($job)['services']['nginx']['labels'])->toContain("traefik.http.middlewares.{$middleware}.headers.customrequestheaders.Host=localhost")
+        ->and(startedCompose($job)['services']['nginx']['labels'])->toContain("traefik.http.routers.http-0-app-nginx.middlewares={$middleware}")
+        ->and(ranUp())->toBeTrue()
+        ->and(previewJobLog($job))->toContain('Fixed automatically: service nginx answers 404 for web.example.com but 500 for localhost on port 80: its HTTP server does not serve the domain. The proxy now sends it Host: localhost, and the name the browser used in X-Forwarded-Host. Change or clear "Host sent to nginx" next to its domain: an application that builds its links from the Host sees localhost.')
+        // What the domain answers now: the error of the application behind it, told as such.
+        ->and(previewJobLog($job))->toContain('Service nginx answers 500 for localhost on port 80: its HTTP server is up, but the application behind it fails. Its log says why.')
+        ->and(previewJobLog($job))->toContain('Started nginx again with the Host its HTTP server serves.')
+        ->and(previewJobLog($job))->toContain('Restarted worker, which depend on them, so they reach their new containers.')
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_contains($line, 'its HTTP server does not serve the domain (it serves other names')))->toBeFalse();
+});
+
+it('does not set again a Host the user cleared, and only tells why the domain answers 404', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['nginx' => ['domain' => 'http://web.example.com', 'upstream_host' => '']])])->saveQuietly();
+    ServiceProtocols::rememberFix($world['application'], 'upstream_host_set', ['nginx' => 'localhost']);
+    (fn () => $this->application->refresh())->call($job);
+    probingServer(["protocol http\nstatus web.example.com 404\nstatus localhost 200\nstatus nginx 404"]);
+
+    previewJobCall($job, 'check_compose_routes', webCompose(), [['service' => 'nginx', 'name' => 'nginx-1', 'state' => 'running']]);
+
+    expect(ranUp())->toBeFalse()
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.example.com', 'upstream_host' => '']])
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Service nginx answers 404 for web.example.com but 200 for localhost on port 80') && str_contains($line, 'set "Host sent to nginx" to localhost')))->toBeTrue()
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Fixed automatically')))->toBeFalse();
+});
+
+it('fixes the Host of a service of a preview in the preview only', function () {
+    $world = previewJobWorld(7);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['nginx' => ['domain' => 'http://web.example.com']])])->saveQuietly();
+    probingServer(["protocol http\nstatus web.example.com 404\nstatus localhost 200\nstatus nginx-pr-7 404"]);
+
+    previewJobCall($job, 'check_compose_routes', webCompose('nginx-pr-7'), [['service' => 'nginx-pr-7', 'name' => 'nginx-pr-7-1', 'state' => 'running']]);
+    $middleware = 'hostrema-host-nginx-pr-7-'.strtolower($world['application']->uuid).'-pr-7';
+
+    expect(startedCompose($job)['services']['nginx-pr-7']['labels'])->toContain("traefik.http.middlewares.{$middleware}.headers.customrequestheaders.Host=localhost")
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.example.com']])
+        ->and($world['application']->fresh()->compose_analysis)->toBeNull()
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Fixed automatically: service nginx-pr-7 answers 404 for web.example.com but 200 for localhost') && str_ends_with($line, '(in this preview; the application keeps its settings).')))->toBeTrue();
 });

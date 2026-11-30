@@ -9,17 +9,23 @@ use App\Models\Application;
  * start (resources/scripts/probe-service.sh) and never from names: a service whose routed port
  * does not speak HTTP (FastCGI, a database, a broker...) cannot have a domain, since a reverse
  * proxy could only answer 502 there; an HTTP server that does not serve the Host of its domain
- * answers 404 where another name works.
+ * answers 404 where another name works. A deployment fixes what it finds once and says so; what
+ * the user sets afterwards (routing a service again, clearing the Host it set) always wins.
  */
 final class ServiceProtocols
 {
     /** Protocols a reverse proxy cannot route HTTP to. */
     public const NOT_HTTP = ['fastcgi', 'tcp'];
 
+    /** What an HTTP server answers for a name it does not serve. */
+    private const UNSERVED = ['400', '404', '421'];
+
     /**
-     * What the last deployment found, by service.
+     * What the last deployment found, by service (by its name in the repository), with what the
+     * deployments changed for it: the domain one removed (removed_domain), the Host one set
+     * (upstream_host_set), and whether the user routes it anyway (routed_by_user).
      *
-     * @return array<string, array{protocol: string, port: int, detail: string, commit: ?string, checked_at: string}>
+     * @return array<string, array{protocol: string, port: int, detail: string, commit: ?string, checked_at: string, removed_domain?: string, upstream_host_set?: string, routed_by_user?: bool}>
      */
     public static function of(Application $application): array
     {
@@ -28,12 +34,82 @@ final class ServiceProtocols
         return is_array($analysis['services'] ?? null) ? $analysis['services'] : [];
     }
 
-    /** @return array{protocol: string, port: int, detail: string, commit: ?string, checked_at: string}|null */
+    /**
+     * What a deployment found about a service that does not speak HTTP, unless the user routes
+     * it anyway.
+     *
+     * @return array{protocol: string, port: int, detail: string, commit: ?string, checked_at: string}|null
+     */
     public static function notHttp(Application $application, string $service): ?array
     {
         $found = self::of($application)[$service] ?? null;
 
-        return $found !== null && in_array($found['protocol'] ?? null, self::NOT_HTTP, true) ? $found : null;
+        return $found !== null && in_array($found['protocol'] ?? null, self::NOT_HTTP, true) && ! ($found['routed_by_user'] ?? false) ? $found : null;
+    }
+
+    /** Whether the user routes $service although a deployment found that it does not speak HTTP. */
+    public static function routedByUser(Application $application, string $service): bool
+    {
+        return (bool) (self::of($application)[$service]['routed_by_user'] ?? false);
+    }
+
+    /**
+     * The user routes $service again (a probe was wrong, or they want its domain anyway): no
+     * deployment removes its domain again, they only tell what its port answers.
+     *
+     * @return ?string the domain a deployment removed, to give it back
+     */
+    public static function routeAgain(Application $application, string $service): ?string
+    {
+        $services = self::of($application);
+        $domain = $services[$service]['removed_domain'] ?? null;
+        $services[$service] = [...($services[$service] ?? []), 'routed_by_user' => true];
+        unset($services[$service]['removed_domain']);
+        self::store($application, $services);
+
+        return is_string($domain) && $domain !== '' ? $domain : null;
+    }
+
+    /**
+     * Keeps what a deployment changed by itself, by service: the domain it removed or the Host it
+     * set (so the user can undo it, and no deployment sets it again once the user cleared it).
+     *
+     * @param  array<string, string>  $values
+     */
+    public static function rememberFix(Application $application, string $key, array $values): void
+    {
+        $services = self::of($application);
+        foreach ($values as $service => $value) {
+            $services[$service] = [...($services[$service] ?? []), $key => $value];
+        }
+        self::store($application, $services);
+    }
+
+    /**
+     * The name the HTTP server of a service serves when it serves none of the hosts of its
+     * domains: another name it was asked for answers something else than 400, 404 or 421 (even an
+     * error of the application). Null when one of its domains works, or no other name does.
+     *
+     * @param  array<string, string>  $statuses  HTTP status by Host header
+     * @param  list<string>  $hosts  the hosts of its domains
+     */
+    public static function servedName(array $statuses, array $hosts): ?string
+    {
+        if ($hosts === []) {
+            return null;
+        }
+        foreach ($hosts as $host) {
+            if (! in_array($statuses[$host] ?? '', self::UNSERVED, true)) {
+                return null;
+            }
+        }
+        foreach ($statuses as $host => $status) {
+            if (! in_array((string) $host, $hosts, true) && ! in_array($status, [...self::UNSERVED, '000'], true)) {
+                return (string) $host;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -157,9 +233,10 @@ final class ServiceProtocols
 
     /**
      * The domains of an application (docker_compose_domains) without those of $services, which
-     * are kept under the name the form uses (php-fpm is php_fpm), as the parser reads them.
+     * are kept under the name the form uses (php-fpm is php_fpm), as the parser reads them; what
+     * else is set for a service (the Host sent to it) stays.
      *
-     * @return array{0: array, 1: list<string>} the domains left, and "service: domain" for each removed
+     * @return array{0: array, 1: array<string, string>} the domains left, and the domain removed by service
      */
     public static function withoutDomains(array $domains, array $services): array
     {
@@ -167,8 +244,11 @@ final class ServiceProtocols
         foreach ($services as $service) {
             foreach (array_unique([str($service)->replace('-', '_')->replace('.', '_')->value(), $service]) as $key) {
                 if (filled(data_get($domains, "{$key}.domain"))) {
-                    $removed[] = "{$service}: ".$domains[$key]['domain'];
-                    unset($domains[$key]);
+                    $removed[$service] = (string) $domains[$key]['domain'];
+                    unset($domains[$key]['domain']);
+                    if (array_filter((array) $domains[$key], 'filled') === []) {
+                        unset($domains[$key]);
+                    }
                 }
             }
         }
@@ -209,12 +289,17 @@ final class ServiceProtocols
      * @param  bool  $unrouted  whether the deployment removes the route (else the user must)
      * @param  ?string  $field  the name of the service in the settings of the application (a
      *                          preview deploys it as <name>-pr-N)
+     * @param  bool  $routedByUser  whether the user routes it anyway (it keeps its domain)
      * @return list<array{0: string, 1: string}>
      */
-    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true, ?string $field = null): array
+    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true, ?string $field = null, bool $routedByUser = false): array
     {
         $domains = implode(', ', $hosts);
-        $route = $unrouted ? "Its domain ({$domains}) was removed" : "Remove its domain ({$domains})";
+        $route = match (true) {
+            $routedByUser => "It keeps its domain ({$domains}), as you route it again: remove the domain if the probe is right",
+            $unrouted => "Its domain ({$domains}) was removed",
+            default => "Remove its domain ({$domains})",
+        };
 
         return match ($result['protocol']) {
             'http' => [...self::virtualHosts($service, $port, $result['statuses'], $hosts, $field ?? $service), ...self::applicationErrors($service, $port, $result['statuses'], $hosts)],
@@ -227,13 +312,6 @@ final class ServiceProtocols
         };
     }
 
-    /**
-     * The probes of the ports of one service worth telling, most conclusive first: when one port
-     * answered (HTTP, FastCGI...), the others that said nothing are only other exposed ports.
-     *
-     * @param  array<int, array{protocol: string, detail: string, statuses: array<string, string>}>  $results  by port
-     * @return array<int, array{protocol: string, detail: string, statuses: array<string, string>}>
-     */
     /**
      * Whether a port of the service answered something that tells what it speaks: a container can
      * run before its server listens, so a port that is closed or silent may still be starting.
@@ -251,6 +329,13 @@ final class ServiceProtocols
         return false;
     }
 
+    /**
+     * The probes of the ports of one service worth telling, most conclusive first: when one port
+     * answered (HTTP, FastCGI...), the others that said nothing are only other exposed ports.
+     *
+     * @param  array<int, array{protocol: string, detail: string, statuses: array<string, string>}>  $results  by port
+     * @return array<int, array{protocol: string, detail: string, statuses: array<string, string>}>
+     */
     public static function conclusive(array $results): array
     {
         $rank = fn (array $result) => match ($result['protocol']) {
@@ -271,9 +356,18 @@ final class ServiceProtocols
     {
         $services = self::of($application);
         foreach ($found as $service => $result) {
-            $services[$service] = [...$result, 'commit' => $commit, 'checked_at' => now()->toIso8601String()];
+            $services[$service] = [...($services[$service] ?? []), ...$result, 'commit' => $commit, 'checked_at' => now()->toIso8601String()];
         }
-        $application->forceFill(['compose_analysis' => json_encode(['services' => $services])])->saveQuietly();
+        self::store($application, $services);
+    }
+
+    /** @param  array<string, array<string, mixed>>  $services */
+    private static function store(Application $application, array $services): void
+    {
+        $analysis = json_decode((string) $application->compose_analysis, true);
+        $analysis = is_array($analysis) ? $analysis : [];
+        $analysis['services'] = $services;
+        $application->forceFill(['compose_analysis' => json_encode($analysis)])->saveQuietly();
     }
 
     /**
@@ -301,9 +395,9 @@ final class ServiceProtocols
      */
     private static function virtualHosts(string $service, int $port, array $statuses, array $hosts, string $field): array
     {
-        $failing = array_filter($hosts, fn (string $host) => in_array($statuses[$host] ?? '', ['400', '404', '421'], true));
+        $failing = array_filter($hosts, fn (string $host) => in_array($statuses[$host] ?? '', self::UNSERVED, true));
         // Another name answered something else (even an error of the application): another server serves it.
-        $working = array_keys(array_filter($statuses, fn (string $status, string $host) => ! in_array($host, $hosts, true) && ! in_array($status, ['400', '404', '421', '000'], true), ARRAY_FILTER_USE_BOTH));
+        $working = array_keys(array_filter($statuses, fn (string $status, string|int $host) => ! in_array((string) $host, $hosts, true) && ! in_array($status, [...self::UNSERVED, '000'], true), ARRAY_FILTER_USE_BOTH));
         if ($failing === [] || $working === []) {
             return [];
         }

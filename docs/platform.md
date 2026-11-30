@@ -339,6 +339,24 @@ Todo compose gerado para um tenant (aplicações, serviços, bancos e previews) 
 - conecta apenas à rede `tenant-{id}`, e os builds deixam de usar `--network host`;
 - num compose com redes próprias (`site`, `db`...), prende o Traefik à rede do recurso (`traefik.docker.network`), a que o proxy sempre alcança. Sem isso, o Traefik escolhe uma das redes do container ao acaso e o domínio responde 502 ou 504 de vez em quando.
 
+No deploy, o compose de uma aplicação escrito para um servidor próprio é ajustado em vez de recusado
+(`ComposeRepair`), e cada ajuste vira uma linha "Corrigido automaticamente: ..." no log do deploy (a
+lista de serviços de um clique, abaixo, continua mostrando só os que rodam sem ajuste):
+
+- redes, volumes e containers com nome próprio (`name: streamvibe_network`, `container_name: app_db`)
+  passam a ter o uuid do recurso no nome; o `container_name` continua valendo como nome do serviço nas
+  redes da stack (nunca na rede do tenant), então quem o usa como host ainda o encontra;
+- o que não roda no nó compartilhado sai do serviço, que roda sem ele: `privileged`, `cap_add` fora
+  da lista, `security_opt` e `sysctls` não permitidos, `network_mode`/`pid`/`ipc` do host (o serviço
+  vai para a rede do recurso), runtime e GPU, drivers de rede e de volume que não são os locais,
+  endereços fixos, labels do proxy que apontam para fora do recurso;
+- um caminho do servidor fora do recurso (`/var/cache/app:/cache`) vira um volume do recurso; um
+  arquivo do servidor (`/etc/localtime`) e o `docker.sock` saem; um caminho com variável é conferido já
+  com o valor padrão dela (`${DATA:-./data}`).
+
+Só é recusado o que não tem como ficar aceitável sem mudar o que o compose faz: `build` com contexto
+`/` ou Dockerfile fora do repositório, `extends` de outro arquivo, `include`, segredos e configs do host.
+
 Também há guardas nos modelos para todas as entradas (UI, API e webhooks): validação de comandos,
 portas, imagens, caminhos, domínios (sem domínio reservado ou de outro tenant), recursos por
 plano (bancos, Docker Compose, backups, previews, bancos públicos e exportação de logs) e o destino do
@@ -432,17 +450,29 @@ plataforma usam root.
 - Cada porta que o proxy roteia é testada pelo que responde, nunca pelo nome do serviço: HTTP, HTTPS,
   FastCGI, TCP (um servidor que fala primeiro ou responde outra coisa), silenciosa ou fechada. Como um
   container roda antes de o servidor dele ouvir, uma porta fechada ou silenciosa é testada de novo por
-  até 30 segundos (para todos os serviços juntos) antes de o deploy concluir. Um
-  serviço que não fala HTTP (php-fpm, um banco) perde o domínio e a rota (um domínio ali só daria 502),
-  sobe de novo sem eles, e os serviços que dependem dele (`depends_on`) são reiniciados para achar o
-  container novo. A tela da aplicação diz por que ele não tem domínio.
-- Um servidor HTTP que responde 404 para o domínio e outra coisa para `localhost` (um `server_name`
-  que não inclui o domínio, com um `default_server` que responde 404) é apontado com o que mudar. O
-  proxy mantém o `Host` que o navegador envia, a menos que você preencha **Host sent to <serviço>** ao
-  lado do domínio: então o proxy envia esse `Host` (o nome que o navegador usou vai em
-  `X-Forwarded-Host`), no Traefik e no Caddy, e o teste usa esse nome. Um preview envia o mesmo `Host`
-  e já sobe sem rota nos serviços que a produção achou que não falam HTTP (o preview perde o domínio
-  deles, a aplicação não).
+  até 30 segundos (para todos os serviços juntos) antes de o deploy concluir. Um servidor HTTP lento
+  (uma aplicação que aquece com pouca CPU) continua sendo HTTP: o teste espera até 20 segundos pela
+  resposta e reconhece uma resposta HTTP que chega depois disso. O teste roda na imagem auxiliar
+  (Alpine) e só usa o que o BusyBox também tem: antes, o `tr` do BusyBox, sem `[:print:]`, fazia a
+  resposta `HTTP/1.1 200 OK` do phpMyAdmin parecer binária, e o domínio dele era tirado.
+- Um serviço que não fala HTTP (php-fpm, um banco), achado assim em dois testes seguidos, perde o
+  domínio e a rota (um domínio ali só daria 502), sobe de novo sem eles, e os serviços que dependem
+  dele (`depends_on`) são reiniciados para achar o container novo. O log diz "Corrigido
+  automaticamente: removed the domains...", e a tela da aplicação diz por que ele não tem domínio, com o
+  que a porta respondeu. Se o teste errou, **Route it again** ao lado do serviço devolve o domínio que o
+  deploy tirou; daí em diante nenhum deploy tira o domínio dele, só diz o que a porta responde.
+- Um servidor HTTP que não atende nenhum dos nomes do domínio (responde 400, 404 ou 421), mas atende
+  `localhost` ou o nome do serviço (um `server_name localhost` com um `default_server` que responde
+  404), recebe esse nome como `Host` no mesmo deploy: o proxy envia esse `Host` (o nome que o navegador
+  usou vai em `X-Forwarded-Host`), no Traefik e no Caddy, e o serviço sobe de novo com a rota nova. O
+  valor fica em **Host sent to <serviço>**, ao lado do domínio, com a nota "Set automatically by a
+  deployment"; apagar o valor (e salvar) volta ao `Host` do navegador, e nenhum deploy o põe de novo (o
+  log passa a só dizer o que mudar). Uma aplicação que monta links a partir do `Host` vê esse nome. Se
+  um dos domínios do serviço funciona, os nomes são de propósito e nada muda. Você também pode
+  preencher o campo antes: o teste usa esse nome.
+- Um preview envia o mesmo `Host` que a aplicação e já sobe sem rota nos serviços que a produção achou
+  que não falam HTTP (o preview perde o domínio deles, a aplicação não). O `Host` que um preview acha
+  sozinho vale só para ele.
 - Onde um container que roda PHP monta um diretório com `composer.json`, o deploy confere
   `vendor/autoload.php` dentro dele e explica a falta: a montagem cobre o que a imagem instalou, não há
   `composer` no container, ou o `composer.lock` tem pacotes que esse Composer não instala
@@ -450,9 +480,11 @@ plataforma usam root.
   1.5.3 com o Composer 2). Também confere o que o `composer.lock` pede da plataforma (versão do PHP,
   extensões `ext-*`, `composer-runtime-api`) contra o PHP do container, com o CLI ou só o `php-fpm`.
 
-O que fica com você: instalar as dependências (no Dockerfile ou ao iniciar o container), as versões de
-PHP e do Composer da imagem, o `composer.json`/`composer.lock` (a plataforma nunca os altera) e a
-configuração do seu servidor web (nomes que ele atende). A plataforma diagnostica e não reescreve.
+O que fica com você: instalar as dependências (no Dockerfile ou ao iniciar o container: a plataforma
+não roda `composer install` por você), as versões de PHP e do Composer da imagem, o
+`composer.json`/`composer.lock` (a plataforma nunca os altera) e a configuração do seu servidor web.
+A plataforma corrige no deploy o que dá para corrigir sem mudar os arquivos do repositório (o compose
+gerado, as rotas, o `Host` enviado), diz o que corrigiu e onde desfazer, e explica o resto.
 
 ### Portas onde os navegadores chegam
 

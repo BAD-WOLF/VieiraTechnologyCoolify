@@ -4,10 +4,13 @@ import { acceptSignUpTerms, expectBranded, screenshot, verificationLink } from '
 /**
  * A customer on the cheapest plan brings a Docker Compose project as it is in its repository
  * (a database volume, the folder of the project mounted and host ports), changes the compose
- * file location and deploys it. Needs a node (the local environment of infra/local, E2E_NODE=1).
+ * file location and deploys it. What would break is fixed in the deployment and said so (the log
+ * is in Portuguese or English); what the user sets afterwards wins. Needs a node (the local
+ * environment of infra/local, E2E_NODE=1).
  */
 const withNode = Boolean(process.env.E2E_NODE);
 const repository = 'https://github.com/clemdesign/docker-symfony-demo';
+const fixed = '(?:Fixed automatically|Corrigido automaticamente)';
 
 test('a customer on the cheapest plan deploys a Docker Compose project as it is in the repository', async ({ browser, request }, testInfo) => {
     test.skip(!withNode, 'Needs a node: run it in the local environment (infra/local) with E2E_NODE=1.');
@@ -103,7 +106,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await expect(location).toHaveValue('/docker-compose.yml');
             await expect(planErrors).toHaveCount(0);
             // What the report did: a domain for every service, php-fpm (FastCGI) included.
-            for (const service of ['php-fpm', 'nginx']) {
+            for (const service of ['php-fpm', 'nginx', 'phpmyadmin']) {
                 await page.locator('div.flex.items-end').filter({ hasText: `Domains for ${service}` }).getByRole('button', { name: 'Generate Domain' }).click();
                 await expect(page.locator(`[id="parsedServiceDomains.${service.replace('-', '_')}.domain"]`)).not.toHaveValue('', { timeout: 30_000 });
             }
@@ -126,56 +129,68 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await screenshot(page, 'cheapest-plan-compose-deploying');
         }));
 
-        await test.step('after the start: php-fpm loses its domain, nginx and Composer are explained', async () => {
+        await test.step('after the start: php-fpm loses its domain, nginx gets the Host it serves, Composer is explained', async () => {
             await logged(/New container started\./);
-            // Found by what the port answers, not by the name of the service.
+            // Found by what the port answers (twice), not by the name of the service.
             await logged(/Service php-fpm speaks FastCGI on port 9001, not HTTP: a domain there can only answer 502\. Its domain .* was removed/);
-            await logged(/Removed the domains of services that do not speak HTTP \(set them again if a probe was wrong\): php-fpm: http:\/\//);
-            await logged(/Started php-fpm again without a route of the proxy\./);
-            await logged(/Restarted nginx, which depend on them/);
+            await logged(new RegExp(`${fixed}: removed the domains of services that do not speak HTTP: php-fpm: http://`));
             // The default server of the image says 404 for the domain; server_name localhost is the application.
-            await logged(/Service nginx answers 404 for .* but \d{3} for localhost on port 80/);
+            await logged(new RegExp(`${fixed}: service nginx answers 404 for .* but \\d{3} for localhost on port 80: its HTTP server does not serve the domain\\. The proxy now sends it Host: localhost`));
+            await logged(/Started php-fpm again without a route of the proxy\./);
+            await logged(/Started nginx again with the Host its HTTP server serves\./);
             await logged(/Service php-fpm: \/app\/vendor\/autoload\.php does not exist in the container/);
             await logged(/Composer 2 cannot install: ocramius\/package-versions 1\.4\.2 \(composer-plugin-api \^1\.0\.0\), symfony\/flex v1\.5\.3/);
             await logged(/Gracefully shutting down build container/);
             await expect(page.getByText(/The image was built and the containers were created, but/)).toHaveCount(0);
+            // phpMyAdmin (Apache) speaks HTTP however slowly it answers, read by the commands of
+            // BusyBox in the helper image.
+            await expect(page.getByText(/Service phpmyadmin does not speak HTTP/)).toHaveCount(0);
+            await expect(page.getByText(/phpmyadmin: http:\/\//)).toHaveCount(0);
             await screenshot(page, 'cheapest-plan-compose-verified');
         });
 
-        await test.step('the configuration tells why php-fpm has no domain, and keeps the project folder', async () => {
+        await test.step('the configuration tells why php-fpm has no domain, the Host it set, and keeps the project folder', async () => {
             await page.goto(configuration);
             const preserve = page.locator('input[type="checkbox"][wire\\:model="application.settings.is_preserve_repository_enabled"]');
             await expect(preserve).toBeChecked({ timeout: 60_000 });
             await expect(page.getByText(/that port 9001 speaks fastcgi, not HTTP/)).toBeVisible({ timeout: 60_000 });
+            await expect(page.getByRole('button', { name: 'Route it again' })).toBeVisible();
             await expect(page.getByText('Domains for nginx')).toBeVisible();
+            await expect(page.getByText('Domains for phpmyadmin')).toBeVisible();
             await expect(page.getByText('Domains for php-fpm')).toHaveCount(0);
+            await expect(page.locator('[id="parsedServiceDomains.nginx.upstream_host"]')).toHaveValue('localhost');
+            await expect(page.getByText(/Set automatically by a deployment: the HTTP server of nginx served/)).toBeVisible();
         });
 
-        await test.step('nginx serves its domain once the proxy sends the Host it answers', () => withToasts(async () => {
-            const domain = (await page.locator('[id="parsedServiceDomains.nginx.domain"]').inputValue()).split(',')[0];
-            const status = async () => {
+        await test.step('nginx serves its domain with the Host the deployment set, until the user clears it', () => withToasts(async () => {
+            const statusOf = async (url: string) => {
                 const tab = await page.context().newPage();
-                const response = await tab.goto(domain);
+                const response = await tab.goto(url);
                 const code = response?.status();
                 await tab.close();
                 return code;
             };
-            // Through the real proxy: the default server of the image answers the domain.
-            expect(await status()).toBe(404);
+            const nginx = (await page.locator('[id="parsedServiceDomains.nginx.domain"]').inputValue()).split(',')[0];
+            const phpmyadmin = (await page.locator('[id="parsedServiceDomains.phpmyadmin.domain"]').inputValue()).split(',')[0];
+            // Through the real proxy: the server of the application answers (without its
+            // dependencies, with an error, not 404), and phpMyAdmin its login page.
+            await expect.poll(() => statusOf(nginx), { timeout: 120_000 }).not.toBe(404);
+            await expect.poll(() => statusOf(phpmyadmin), { timeout: 120_000 }).toBe(200);
+
+            // The user takes it back: the next deployment keeps it cleared, and only says why.
             const upstreamHost = page.locator('[id="parsedServiceDomains.nginx.upstream_host"]');
-            await upstreamHost.fill('localhost');
+            await upstreamHost.fill('');
             await page.locator('form').filter({ has: page.locator('#application\\.docker_compose_location') }).getByRole('button', { name: 'Save' }).click();
             await explained('saving the Host', () => expect(page.getByText('Application settings updated!').first()).toBeVisible({ timeout: 60_000 }));
-            // Saved: a new deployment reads it.
             await page.reload();
-            await expect(upstreamHost).toHaveValue('localhost', { timeout: 60_000 });
+            await expect(upstreamHost).toHaveValue('', { timeout: 60_000 });
             await page.getByRole('button', { name: /^(Redeploy|Deploy)$/ }).first().click();
             await explained('opening the deployment', () => page.waitForURL(/\/deployment\/[^/]+$/, { timeout: 60_000 }));
-            await logged(/The proxy sends Host: localhost to service nginx/);
+            await logged(/Service nginx answers 404 for .* but \d{3} for localhost on port 80: its HTTP server does not serve the domain .* set "Host sent to nginx" to localhost/);
             await logged(/Gracefully shutting down build container/);
-            await expect(page.getByText(/Ignored the Host set for service nginx/)).toHaveCount(0);
-            // Now the server of the application answers (without its dependencies, with an error, not 404).
-            await expect.poll(status, { timeout: 120_000 }).not.toBe(404);
+            await expect(page.getByText(new RegExp(`${fixed}: service nginx`))).toHaveCount(0);
+            await expect(page.getByText(/The proxy sends Host: localhost to service nginx/)).toHaveCount(0);
+            await expect.poll(() => statusOf(nginx), { timeout: 120_000 }).toBe(404);
         }));
     } finally {
         await context.close();

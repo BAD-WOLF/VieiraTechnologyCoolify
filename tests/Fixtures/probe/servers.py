@@ -2,8 +2,9 @@
 
     python3 servers.py <ports file> <certificate> <key>
 
-Writes {"banner": port, "error": port, "silent": port, "https": port, "closed": port} to the
-ports file once every server listens, then serves until it is stopped.
+Writes {"banner": port, "error": port, "binary": port, "tls": port, "silent": port, "https": port,
+"slow": port, "warming": port, "closed": port} to the ports file once every server listens, then
+serves until it is stopped.
 """
 
 import http.server
@@ -47,6 +48,20 @@ def error(conn):
     conn.close()
 
 
+def binary(conn):
+    # Answers with bytes that are not text, like the protocol of a database.
+    conn.recv(4096)
+    conn.sendall(bytes([0, 1, 2, 3, 0xFE, 0xFF, 7, 8]) * 6)
+    conn.close()
+
+
+def tls(conn):
+    # A TLS server that turns away what is not a handshake it accepts: an alert record.
+    conn.recv(4096)
+    conn.sendall(bytes([0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46]))
+    conn.close()
+
+
 def silent(conn):
     conn.recv(4096)
     time.sleep(30)
@@ -54,6 +69,9 @@ def silent(conn):
 
 
 class Hello(http.server.BaseHTTPRequestHandler):
+    # Like Apache (RequestReadTimeout), a request that does not come in a few seconds is dropped.
+    timeout = 4
+
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Length", "2")
@@ -64,20 +82,53 @@ class Hello(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Slow(Hello):
+    # Every answer takes 2 seconds, like an application on a small share of CPU.
+    def do_GET(self):
+        time.sleep(2)
+        super().do_GET()
+
+
+class Warming(Hello):
+    # The first answer takes 6 seconds (an application that warms up), the next ones are quick.
+    started = []
+
+    def do_GET(self):
+        if not Warming.started:
+            Warming.started.append(True)
+            time.sleep(6)
+        super().do_GET()
+
+
+class Quiet(http.server.ThreadingHTTPServer):
+    # A probe that stops waiting closes the connection: nothing to report.
+    def handle_error(self, request, client_address):
+        pass
+
+
+def http_server(handler):
+    server = Quiet(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1]
+
+
 def main():
     ports_file, certificate, key = sys.argv[1:4]
     ports = {}
-    for name, answer in (("banner", banner), ("error", error), ("silent", silent)):
+    for name, answer in (("banner", banner), ("error", error), ("binary", binary), ("tls", tls), ("silent", silent)):
         sock = listen()
         ports[name] = sock.getsockname()[1]
         serve(sock, answer)
 
-    https = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hello)
+    https = Quiet(("127.0.0.1", 0), Hello)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(certificate, key)
     https.socket = context.wrap_socket(https.socket, server_side=True)
     ports["https"] = https.server_address[1]
     threading.Thread(target=https.serve_forever, daemon=True).start()
+
+    ports["slow"] = http_server(Slow)
+    ports["warming"] = http_server(Warming)
 
     closed = listen()
     ports["closed"] = closed.getsockname()[1]

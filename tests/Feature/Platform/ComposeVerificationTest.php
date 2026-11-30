@@ -6,9 +6,15 @@
  * why Composer dependencies are missing (ComposerDiagnosis). Nothing depends on service names.
  */
 
+use App\Models\Application;
+use App\Models\StandaloneDocker;
 use App\Services\Platform\ComposerDiagnosis;
 use App\Services\Platform\ComposeStart;
 use App\Services\Platform\ServiceProtocols;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+
+// What the deployments keep for an application is stored with it.
+uses(RefreshDatabase::class);
 
 it('reads the routes of the proxy from the labels of each service', function () {
     $compose = ['services' => [
@@ -62,13 +68,48 @@ it('finds the services that depend on others, in both forms of depends_on', func
         ->and(ServiceProtocols::dependents($compose, ['nginx']))->toBe([]);
 });
 
-it('removes the domains of services under the name the form keeps them', function () {
-    $domains = ['php_fpm' => ['domain' => 'http://php.localhost'], 'nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']];
+it('removes the domains of services under the name the form keeps them, and nothing else set for them', function () {
+    $domains = ['php_fpm' => ['domain' => 'http://php.localhost', 'upstream_host' => 'localhost'], 'nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']];
 
     expect(ServiceProtocols::withoutDomains($domains, ['php-fpm', 'api.v2']))->toBe([
-        ['nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']],
-        ['php-fpm: http://php.localhost'],
-    ])->and(ServiceProtocols::withoutDomains(['db' => ['domain' => 'http://db.localhost']], ['db']))->toBe([[], ['db: http://db.localhost']]);
+        ['php_fpm' => ['upstream_host' => 'localhost'], 'nginx' => ['domain' => 'http://web.localhost'], 'api.v2' => ['domain' => '']],
+        ['php-fpm' => 'http://php.localhost'],
+    ])->and(ServiceProtocols::withoutDomains(['db' => ['domain' => 'http://db.localhost', 'upstream_host' => '']], ['db']))->toBe([[], ['db' => 'http://db.localhost']]);
+});
+
+it('finds the name an HTTP server serves when it serves none of its domains', function (array $statuses, array $hosts, ?string $name) {
+    expect(ServiceProtocols::servedName($statuses, $hosts))->toBe($name);
+})->with([
+    'the default server says 404, localhost reaches the application (even failing)' => [['app.example.com' => '404', 'localhost' => '500', 'web' => '404'], ['app.example.com'], 'localhost'],
+    'only the name of the service' => [['app.example.com' => '404', 'localhost' => '404', 'web' => '200'], ['app.example.com'], 'web'],
+    '421 and a redirect' => [['app.example.com' => '421', 'localhost' => '301'], ['app.example.com'], 'localhost'],
+    'its domain works' => [['app.example.com' => '200', 'localhost' => '200'], ['app.example.com'], null],
+    'one of its domains works: names served on purpose' => [['a.example.com' => '404', 'b.example.com' => '200', 'localhost' => '200'], ['a.example.com', 'b.example.com'], null],
+    'its domain did not answer in time' => [['app.example.com' => '000', 'localhost' => '200'], ['app.example.com'], null],
+    'no other name works' => [['app.example.com' => '404', 'localhost' => '404', 'web' => '000'], ['app.example.com'], null],
+    'no domain' => [['localhost' => '200'], [], null],
+]);
+
+it('keeps what the deployments changed for a service across what they find, and gives back a removed domain', function () {
+    $application = Application::forceCreate([
+        'name' => 'app', 'git_repository' => 'https://github.com/owner/app', 'git_branch' => 'main', 'build_pack' => 'dockercompose', 'ports_exposes' => '80',
+        'environment_id' => 1, 'destination_id' => 1, 'destination_type' => StandaloneDocker::class,
+    ]);
+    $application->forceFill(['compose_analysis' => json_encode(['services' => [], 'other' => ['kept' => true]])])->saveQuietly();
+
+    ServiceProtocols::remember($application, ['php' => ['protocol' => 'tcp', 'port' => 80, 'detail' => '-ERR']], 'abc');
+    ServiceProtocols::rememberFix($application, 'removed_domain', ['php' => 'http://php.example.com']);
+    ServiceProtocols::remember($application, ['php' => ['protocol' => 'tcp', 'port' => 80, 'detail' => '-ERR']], 'def');
+
+    expect(ServiceProtocols::of($application)['php'])->toMatchArray(['protocol' => 'tcp', 'commit' => 'def', 'removed_domain' => 'http://php.example.com'])
+        ->and(ServiceProtocols::notHttp($application, 'php'))->not->toBeNull()
+        ->and(ServiceProtocols::routeAgain($application, 'php'))->toBe('http://php.example.com')
+        // Once given back, it is not given twice; the user routes the service from then on.
+        ->and(ServiceProtocols::routeAgain($application, 'php'))->toBeNull()
+        ->and(ServiceProtocols::notHttp($application, 'php'))->toBeNull()
+        ->and(ServiceProtocols::routedByUser($application, 'php'))->toBeTrue()
+        ->and(ServiceProtocols::routedByUser($application, 'web'))->toBeFalse()
+        ->and(json_decode((string) $application->compose_analysis, true)['other'])->toBe(['kept' => true]);
 });
 
 it('accepts only a name, maybe with a port, as the Host sent to a service', function (?string $host, bool $valid) {

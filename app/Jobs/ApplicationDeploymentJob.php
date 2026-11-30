@@ -19,6 +19,7 @@ use App\Models\SwarmDocker;
 use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
 use App\Services\Platform\ComposerDiagnosis;
+use App\Services\Platform\ComposeRepair;
 use App\Services\Platform\ComposeStart;
 use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
@@ -648,6 +649,15 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 return;
             }
             $this->record_preview_paths(convertToArray($composeFile));
+            try {
+                $raw = Yaml::parse((string) $this->application->docker_compose_raw);
+            } catch (\Throwable) {
+                $raw = null;
+            }
+            [$composeFile, $notices] = ComposeRepair::keepContainerNames(is_array($raw) ? $raw : [], convertToArray($composeFile), $this->application->uuid, $this->pull_request_id);
+            foreach ($notices as $notice) {
+                $this->application_deployment_queue->addLogEntry($notice);
+            }
 
             // Add build secrets to compose file if enabled and BuildKit is supported
             if ($this->application->settings->use_build_secrets && $this->dockerBuildkitSupported && ! empty($this->build_secrets)) {
@@ -668,7 +678,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             }
             $upstreamHosts = $this->compose_upstream_hosts($serviceNames);
             if ($upstreamHosts !== []) {
-                $composeFile = ServiceProtocols::withUpstreamHosts(convertToArray($composeFile), $upstreamHosts, $this->application->uuid);
+                $composeFile = ServiceProtocols::withUpstreamHosts(convertToArray($composeFile), $upstreamHosts, $this->host_middleware_suffix());
                 foreach ($upstreamHosts as $service => $host) {
                     $this->application_deployment_queue->addLogEntry("The proxy sends Host: {$host} to service {$service} (the name the browser used goes in X-Forwarded-Host).");
                 }
@@ -1944,7 +1954,15 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
     }
 
-    /** @param  list<array{service: string, name: string, state: string}>  $containers */
+    /**
+     * Probes each port the proxy routes. A service that does not speak HTTP (found twice: not a
+     * moment of its start) loses its domain and its route, unless the user routes it again; an
+     * HTTP server that serves none of the names of its domains, but another one, gets that name
+     * as its Host, unless the user cleared the one a deployment set. Both are fixed in this
+     * deployment, and said so.
+     *
+     * @param  list<array{service: string, name: string, state: string}>  $containers
+     */
     private function check_compose_routes(array $compose, array $containers): void
     {
         $routes = ServiceProtocols::routes($compose);
@@ -1959,21 +1977,24 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $upstreamHosts = $this->compose_upstream_hosts(array_map('strval', array_keys($routes)));
         $found = [];
         $notHttp = [];
+        $hostFixes = [];
         // The containers start together: what has not answered yet gets the same time to start.
         $deadline = time() + $this->probe_wait;
         foreach ($routes as $service => $route) {
             if (! isset($running[$service])) {
                 continue;
             }
+            $field = $this->original_service_name($service);
             $hosts = isset($upstreamHosts[$service]) ? [$upstreamHosts[$service]] : $route['hosts'];
             // Without a port in the domain, the proxy uses the one the container exposes.
             $ports = $route['port'] !== null ? [$route['port']] : $this->exposed_ports($running[$service]);
+            $probe = fn (int $port) => ServiceProtocols::parse((string) instant_remote_process(
+                [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, array_values(array_unique([...$hosts, 'localhost', $service])))], $this->server, false
+            ));
             do {
                 $results = [];
                 foreach ($ports as $port) {
-                    $results[$port] = ServiceProtocols::parse((string) instant_remote_process(
-                        [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, array_values(array_unique([...$hosts, 'localhost', $service])))], $this->server, false
-                    ));
+                    $results[$port] = $probe($port);
                 }
                 // A container runs before its server listens: a closed or silent port may be starting.
                 $starting = ! ServiceProtocols::answered($results) && time() < $deadline;
@@ -1981,20 +2002,47 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                     sleep($this->probe_interval);
                 }
             } while ($starting);
+            $routedByUser = ServiceProtocols::routedByUser($this->application, $field);
             foreach (ServiceProtocols::conclusive($results) as $port => $result) {
+                if (in_array($result['protocol'], ServiceProtocols::NOT_HTTP, true)) {
+                    sleep($this->probe_interval);
+                    $again = $probe($port);
+                    if ($again['protocol'] !== $result['protocol']) {
+                        $this->application_deployment_queue->addLogEntry("Service {$service} answered on port {$port} as {$result['protocol']}, then as {$again['protocol']}: only the last answer counts, and its domain stays.");
+                        $result = $again;
+                    }
+                }
                 $found[$service] ??= ['protocol' => $result['protocol'], 'port' => $port, 'detail' => $result['detail']];
-                foreach (ServiceProtocols::diagnose($service, $port, $result, $hosts, $unroutable, $this->original_service_name($service)) as [$level, $message]) {
+                $served = $result['protocol'] === 'http' && $unroutable && ! isset($upstreamHosts[$service]) && ! $this->upstream_host_cleared($field)
+                    ? ServiceProtocols::servedName($result['statuses'], $hosts) : null;
+                if ($served !== null) {
+                    $hostFixes[$service] = $served;
+                    $failing = collect($hosts)->map(fn (string $host) => "{$result['statuses'][$host]} for {$host}")->implode(', ');
+                    $this->application_deployment_queue->addLogEntry(__('Fixed automatically').": service {$service} answers {$failing} but {$result['statuses'][$served]} for {$served} on port {$port}: its HTTP server does not serve the domain. The proxy now sends it Host: {$served}, and the name the browser used in X-Forwarded-Host"
+                        .($this->pull_request_id === 0 ? ". Change or clear \"Host sent to {$field}\" next to its domain: an application that builds its links from the Host sees {$served}." : ' (in this preview; the application keeps its settings).'));
+                }
+                $diagnosed = ServiceProtocols::diagnose($service, $port, $result, $served !== null ? [$served] : $hosts, $unroutable && ! $routedByUser, $field, $routedByUser);
+                foreach ($diagnosed as [$level, $message]) {
                     $this->application_deployment_queue->addLogEntry($message, $level === 'error' ? 'stderr' : 'stdout');
                 }
-                if (in_array($result['protocol'], ServiceProtocols::NOT_HTTP, true)) {
+                if (in_array($result['protocol'], ServiceProtocols::NOT_HTTP, true) && ! $routedByUser) {
                     $notHttp[] = $service;
                 }
             }
         }
         $this->remember_compose_services($found);
-        if ($notHttp !== [] && $unroutable) {
-            $this->unroute_compose_services(array_values(array_unique($notHttp)), $compose);
+        if ($unroutable && ($notHttp !== [] || $hostFixes !== [])) {
+            $this->route_compose_services_again(array_values(array_unique($notHttp)), $hostFixes, $compose);
         }
+    }
+
+    /** Whether the user cleared the Host a deployment set for $field (they want the browser's). */
+    private function upstream_host_cleared(string $field): bool
+    {
+        $set = ServiceProtocols::of($this->application)[$field]['upstream_host_set'] ?? null;
+        $domains = json_decode((string) $this->application->docker_compose_domains, true) ?: [];
+
+        return filled($set) && blank(data_get($domains, str($field)->replace('-', '_')->replace('.', '_')->value().'.upstream_host'));
     }
 
     /**
@@ -2035,14 +2083,19 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     }
 
     /**
-     * Starts $services again without the route of the proxy and without their domains (of the
-     * application, or of the preview being deployed), which could only answer 502.
+     * Starts again the services whose route changes: without the route of the proxy and their
+     * domains (of the application, or of the preview being deployed) those in $unrouted, which
+     * could only answer 502; with the Host their HTTP server serves those in $hosts.
+     *
+     * @param  list<string>  $unrouted
+     * @param  array<string, string>  $hosts  by service
      */
-    private function unroute_compose_services(array $services, array $compose): void
+    private function route_compose_services_again(array $unrouted, array $hosts, array $compose): void
     {
-        $this->remove_compose_domains($services);
-        $yaml = Yaml::dump(ServiceProtocols::withoutProxyLabels($compose, $services), 10);
-        $this->docker_compose_base64 = base64_encode($yaml);
+        $this->remove_compose_domains($unrouted);
+        $this->keep_compose_upstream_hosts($hosts);
+        $compose = ServiceProtocols::withUpstreamHosts(ServiceProtocols::withoutProxyLabels($compose, $unrouted), $hosts, $this->host_middleware_suffix());
+        $this->docker_compose_base64 = base64_encode(Yaml::dump($compose, 10));
         [$command, $inHelper] = $this->compose_up;
         $this->execute_remote_command([
             executeInDocker($this->deployment_uuid, "echo '{$this->docker_compose_base64}' | base64 -d | tee {$this->workdir}{$this->generated_compose} > /dev/null"),
@@ -2053,14 +2106,48 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
         $this->write_deployment_configurations();
         $this->execute_remote_command([$inHelper ? executeInDocker($this->deployment_uuid, $command) : $command, 'hidden' => true]);
-        $this->application_deployment_queue->addLogEntry('Started '.implode(', ', $services).' again without a route of the proxy.');
+        if ($unrouted !== []) {
+            $this->application_deployment_queue->addLogEntry('Started '.implode(', ', $unrouted).' again without a route of the proxy.');
+        }
+        if ($hosts !== []) {
+            $this->application_deployment_queue->addLogEntry('Started '.implode(', ', array_keys($hosts)).' again with the Host its HTTP server serves.');
+        }
         // Their new containers have new addresses: what depends on them may still use the old ones.
+        $services = array_values(array_unique([...$unrouted, ...array_keys($hosts)]));
         $dependents = ServiceProtocols::dependents($compose, $services);
         if ($dependents !== [] && str_ends_with($command, ' up -d')) {
             $restart = substr($command, 0, -strlen(' up -d')).' restart '.implode(' ', array_map('escapeshellarg', $dependents));
             $this->execute_remote_command([$inHelper ? executeInDocker($this->deployment_uuid, $restart) : $restart, 'hidden' => true]);
             $this->application_deployment_queue->addLogEntry('Restarted '.implode(', ', $dependents).', which depend on them, so they reach their new containers.');
         }
+    }
+
+    /**
+     * The Host a deployment found for services of the application goes into its settings ("Host
+     * sent to"), where the user changes or clears it; a preview only uses it.
+     *
+     * @param  array<string, string>  $hosts  by service
+     */
+    private function keep_compose_upstream_hosts(array $hosts): void
+    {
+        if ($hosts === [] || $this->pull_request_id !== 0) {
+            return;
+        }
+        $domains = json_decode((string) $this->application->docker_compose_domains, true) ?: [];
+        $set = [];
+        foreach ($hosts as $service => $host) {
+            $key = str($service)->replace('-', '_')->replace('.', '_')->value();
+            $domains[$key] = [...(array) ($domains[$key] ?? []), 'upstream_host' => $host];
+            $set[$service] = $host;
+        }
+        $this->application->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
+        ServiceProtocols::rememberFix($this->application, 'upstream_host_set', $set);
+    }
+
+    /** Names the middleware of the Host per deployment target: a preview may send another Host. */
+    private function host_middleware_suffix(): string
+    {
+        return $this->pull_request_id === 0 ? $this->application->uuid : "{$this->application->uuid}-pr-{$this->pull_request_id}";
     }
 
     /**
@@ -2134,11 +2221,11 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
      */
     private function services_without_http(array $services): array
     {
-        $notHttp = array_filter(ServiceProtocols::of($this->application), fn (array $found) => in_array($found['protocol'] ?? null, ServiceProtocols::NOT_HTTP, true));
         $found = [];
         foreach ($services as $service) {
-            if (isset($notHttp[$this->original_service_name($service)])) {
-                $found[$service] = $notHttp[$this->original_service_name($service)];
+            // Not those the user routes again.
+            if ($notHttp = ServiceProtocols::notHttp($this->application, $this->original_service_name($service))) {
+                $found[$service] = $notHttp;
             }
         }
 
@@ -2156,20 +2243,27 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     /**
      * Removes the domains of $services (of the application, or of the preview being deployed),
      * which could only answer 502; both keep them by the name of the service in the repository.
+     * The application keeps what it removed, for "Route it again".
      *
      * @param  list<string>  $services
      */
     private function remove_compose_domains(array $services): void
     {
         $owner = $this->pull_request_id === 0 ? $this->application : $this->preview;
-        if (! $owner) {
+        if (! $owner || $services === []) {
             return;
         }
         [$domains, $removed] = ServiceProtocols::withoutDomains(json_decode((string) $owner->docker_compose_domains, true) ?: [], array_map(fn (string $service) => $this->original_service_name($service), $services));
-        if ($removed !== []) {
-            $owner->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
-            $this->application_deployment_queue->addLogEntry('Removed the domains of services that do not speak HTTP (set them again if a probe was wrong): '.implode('; ', $removed).'.');
+        if ($removed === []) {
+            return;
         }
+        $owner->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
+        if ($this->pull_request_id === 0) {
+            ServiceProtocols::rememberFix($this->application, 'removed_domain', $removed);
+        }
+        $this->application_deployment_queue->addLogEntry(__('Fixed automatically').': removed the domains of services that do not speak HTTP: '
+            .collect($removed)->map(fn (string $domain, string $service) => "{$service}: {$domain}")->implode('; ')
+            .'. If a probe was wrong, "Route it again" next to the service, in Domains, gives the domain back.');
     }
 
     /** What a preview mounts inside the directory of the application goes with it (RepositoryFiles::previewLeftovers). */
