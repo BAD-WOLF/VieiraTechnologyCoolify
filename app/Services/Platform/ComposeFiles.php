@@ -176,8 +176,10 @@ final class ComposeFiles
      */
     public static function load(Application $application): array
     {
+        $analysis = json_decode((string) $application->compose_analysis, true);
         $context = GitCheckout::for($application)->readComposeContext(
-            $application->destination->server, (string) $application->base_directory, (string) $application->docker_compose_location, self::selection($application)
+            $application->destination->server, (string) $application->base_directory, (string) $application->docker_compose_location, self::selection($application),
+            is_array($analysis['holders'] ?? null) ? $analysis['holders'] : []
         );
         if (blank($context['content'])) {
             $path = rtrim((string) $application->base_directory, '/').$application->docker_compose_location;
@@ -213,6 +215,8 @@ final class ComposeFiles
             }
         }
         usort($discovered['projects'], fn (array $a, array $b) => strcmp((string) $a['root'], (string) $b['root']));
+        // The submodules that hold the application: Load Compose file checks them out at once next time.
+        ComposeAnalysis::put($application, 'holders', self::holders(self::fromRoot($base, (string) $application->docker_compose_location), $context['submodules']));
         self::remember($application, [
             'next' => array_map(fn (string $path) => self::fromBase($base, $path), $discovered['next']),
             'merged' => array_map(fn (string $path) => self::fromBase($base, $path), $context['merged']),
@@ -280,6 +284,10 @@ final class ComposeFiles
         $settings->is_git_lfs_enabled = (bool) $application->settings?->is_git_lfs_enabled;
         $settings->is_git_shallow_clone_enabled = (bool) $application->settings?->is_git_shallow_clone_enabled;
         $settings->save();
+        if ($project['submodule'] !== null) {
+            // Its first Load Compose file checks the submodule out at once.
+            ComposeAnalysis::put($created, 'holders', [$project['submodule']]);
+        }
 
         return $created;
     }
@@ -363,6 +371,36 @@ final class ComposeFiles
         }
 
         return $holder;
+    }
+
+    /**
+     * The submodules of $submodules that hold $path, the outermost first.
+     *
+     * @return list<string>
+     */
+    public static function holders(string $path, array $submodules): array
+    {
+        $holders = array_values(array_filter(array_map(fn ($submodule) => trim((string) $submodule, '/'), $submodules), fn (string $submodule) => $submodule !== '' && str_starts_with(trim($path, '/'), "{$submodule}/")));
+        usort($holders, fn (string $a, string $b) => strlen($a) <=> strlen($b));
+
+        return array_values(array_unique($holders));
+    }
+
+    /**
+     * A path and the directories that hold it (a/b/c: a, a/b, a/b/c).
+     *
+     * @return list<string>
+     */
+    public static function prefixes(string $path): array
+    {
+        $prefixes = [];
+        $current = '';
+        foreach (array_filter(explode('/', trim($path, '/')), fn (string $part) => $part !== '') as $part) {
+            $current = $current === '' ? $part : "{$current}/{$part}";
+            $prefixes[] = $current;
+        }
+
+        return $prefixes;
     }
 
     /** The directory of a path from the root of the repository ('' for the root). */

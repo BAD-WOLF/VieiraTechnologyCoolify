@@ -1799,7 +1799,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $this->create_workdir();
         $this->execute_remote_command(
             [
-                executeInDocker($this->deployment_uuid, "cd {$this->workdir} && git log -1 {$this->commit} --pretty=%B"),
+                // In the repository: a base directory inside a submodule is another repository.
+                executeInDocker($this->deployment_uuid, "cd {$this->basedir} && git log -1 {$this->commit} --pretty=%B"),
                 'hidden' => true,
                 'save' => 'commit_message',
             ]
@@ -2047,7 +2048,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                     $this->application_deployment_queue->addLogEntry(__('Fixed automatically').": service {$service} answers {$failing} but {$result['statuses'][$served]} for {$served} on port {$port}: its HTTP server does not serve the domain. The proxy now sends it Host: {$served}, and the name the browser used in X-Forwarded-Host"
                         .($this->pull_request_id === 0 ? ". Change or clear \"Host sent to {$field}\" next to its domain: an application that builds its links from the Host sees {$served}." : ' (in this preview; the application keeps its settings).'));
                 }
-                $diagnosed = ServiceProtocols::diagnose($service, $port, $result, $served !== null ? [$served] : $hosts, $unroutable && ! $routedByUser, $field, $routedByUser);
+                // A port the container exposes may still be starting; one only the domain names may be wrong.
+                $waited = $result['protocol'] === 'closed' && in_array($port, $route['port'] === null ? $ports : $this->exposed_ports($running[$service]), true) ? $this->probe_wait : null;
+                $diagnosed = ServiceProtocols::diagnose($service, $port, $result, $served !== null ? [$served] : $hosts, $unroutable && ! $routedByUser, $field, $routedByUser, $waited);
                 foreach ($diagnosed as [$level, $message]) {
                     $this->application_deployment_queue->addLogEntry($message, $level === 'error' ? 'stderr' : 'stdout');
                 }

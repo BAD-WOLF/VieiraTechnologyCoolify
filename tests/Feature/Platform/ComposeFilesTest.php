@@ -103,6 +103,13 @@ it('reads the listing of a checkout: files, submodules checked out or not, names
         ->and(ComposeFiles::holder('compose.yaml', ['assets/react']))->toBeNull();
 });
 
+it('knows the submodules that hold a path and the directories above it', function () {
+    expect(ComposeFiles::holders('a/b/c/compose.yaml', ['a/b', 'x', 'a', 'a/bc']))->toBe(['a', 'a/b'])
+        ->and(ComposeFiles::holders('compose.yaml', ['a']))->toBe([])
+        ->and(ComposeFiles::prefixes('/a/b/c/'))->toBe(['a', 'a/b', 'a/b/c'])
+        ->and(ComposeFiles::prefixes(''))->toBe([]);
+});
+
 it('lists a real checkout with its submodules, checked out or not', function () {
     gitRequire('git');
     $area = gitArea();

@@ -170,23 +170,32 @@ final class GitCheckout
 
     /**
      * Puts the files of the checkout in $container on $server. $run runs a command on the server
-     * (by default, without logging it).
+     * (by default, without logging it). $before runs first and $then after, in the same trip to
+     * the server: each trip opens a connection, seconds on a slow server. Returns what $run did.
      *
      * @param  array{config: array<string, string>, secrets: array<string, string>}  $settings
      */
-    public function install(Server $server, string $container, array $settings, ?callable $run = null): void
+    public function install(Server $server, string $container, array $settings, ?callable $run = null, string $before = '', string $then = ''): mixed
     {
         $run ??= fn (string $command) => instant_remote_process([$command], $server);
         $directory = sys_get_temp_dir().'/hostrema-git-'.Str::lower(Str::random(32));
         File::ensureDirectoryExists($directory, 0700);
         $remote = '/tmp/hostrema-git-'.Str::lower(Str::random(40)).'.tar';
+        $removed = false;
         try {
             $archive = self::archive("{$directory}/checkout.tar", $this->files($settings));
             instant_scp($archive, $remote, $server);
-            $run('docker cp - '.escapeshellarg($container).':/root < '.$remote);
+            // The archive (credentials) goes away in the same trip, whatever docker cp did.
+            $output = $run(($before !== '' ? "{$before} && " : '').'docker cp - '.escapeshellarg($container).':/root < '.$remote
+                .'; status=$?; rm -f '.$remote.'; [ "$status" -eq 0 ]'.($then !== '' ? " && {$then}" : ''));
+            $removed = true;
+
+            return $output;
         } finally {
             File::deleteDirectory($directory);
-            instant_remote_process(['rm -f '.$remote], $server, false);
+            if (! $removed) {
+                instant_remote_process(['rm -f '.$remote], $server, false);
+            }
         }
     }
 
@@ -249,6 +258,11 @@ final class GitCheckout
         return $files;
     }
 
+    /** Separate the parts of the output of readComposeContext()'s trips to the server. */
+    private const HOSTS_MARK = '--- known hosts ---';
+
+    private const MERGE_MARK = '--- merged compose file ---';
+
     /** The commit printed by the --resolve command, if any. */
     public static function resolvedCommit(string $output): ?string
     {
@@ -292,42 +306,54 @@ final class GitCheckout
      * @param  list<string>  $extra  the files chosen to merge over $location, from the base directory
      * @return array{content: ?string, paths: list<string>, submodules: list<string>, merged: list<string>, env: array<string, string>, populated: list<string>}
      */
-    public function readComposeContext(Server $server, string $baseDirectory, string $location, array $extra): array
+    public function readComposeContext(Server $server, string $baseDirectory, string $location, array $extra, array $holders = []): array
     {
         $compose = ComposeFiles::fromRoot($baseDirectory, $location);
         $root = trim($baseDirectory, '/');
         $repository = '/artifacts/compose';
         $container = 'hostrema-git-'.new Cuid2;
         $helper = config('constants.coolify.helper_image').':'.instanceSettings()->helper_version;
-        // At most fifteen minutes: the container goes away even if this request dies.
-        instant_remote_process(['docker run -d --rm --name '.escapeshellarg($container).' --entrypoint sleep '.escapeshellarg($helper).' 900'], $server);
+        $started = false;
+        $removed = false;
         try {
-            $checkout = function (array $paths, array $submodules) use ($server, $container, $repository): array {
-                $this->install($server, $container, $this->settings(['sparse' => array_map(fn (string $path) => "/{$path}", $paths), 'submodules' => $submodules]));
+            $checkout = function (array $paths, array $submodules) use ($server, $container, $repository, $helper, &$started): array {
+                // The first trip starts the helper container: at most fifteen minutes, it goes away even if this request dies.
+                $before = $started ? '' : 'docker run -d --rm --name '.escapeshellarg($container).' --entrypoint sleep '.escapeshellarg($helper).' 900 >/dev/null';
+                $started = true;
+                $hosts = self::DIR.'/known_hosts';
                 try {
-                    // The listing in the same trip to the server.
-                    $output = instant_remote_process([self::checkoutCommand($container, $repository).' && '.self::exec($container, ComposeFiles::listCommand($repository))], $server);
-                } finally {
+                    // The checkout, its listing and the host keys it met, in the trip that installs it.
+                    $output = (string) $this->install($server, $container, $this->settings(['sparse' => array_map(fn (string $path) => "/{$path}", $paths), 'submodules' => $submodules]), null, $before,
+                        self::checkoutCommand($container, $repository).' && '.self::exec($container, ComposeFiles::listCommand($repository))
+                        .' && echo '.escapeshellarg(self::HOSTS_MARK).' && '.self::exec($container, 'if [ -f '.escapeshellarg($hosts).' ]; then base64 < '.escapeshellarg($hosts).' | tr -d "\n"; fi'));
+                } catch (\Throwable $error) {
+                    // The host keys met before it failed stay trusted.
                     $this->rememberFrom($server, $container);
+                    throw $error;
+                }
+                [$listing, $known] = array_pad(explode(self::HOSTS_MARK, $output, 2), 2, '');
+                if (trim($known) !== '') {
+                    $this->remember((string) base64_decode(trim($known), true));
                 }
 
-                return ComposeFiles::parseListing((string) $output);
+                return ComposeFiles::parseListing($listing);
             };
-            // The listing comes without the contents of the files: the files chosen and the usual
-            // .env files of the root come in the first checkout; another one only for what the
-            // listing shows beyond them.
+            // The listing comes without the contents of the files: the files chosen, the usual .env
+            // files of the root and the submodules that held the application last time come in
+            // the first checkout; another one only for what the listing shows beyond them.
+            $modules = array_values(array_filter($holders, fn ($holder) => is_string($holder) && trim($holder, '/') !== ''));
             $sparse = array_values(array_unique([
                 $compose, '.gitmodules',
                 ...array_map(fn (string $file) => ComposeFiles::fromRoot($baseDirectory, $file), $extra),
                 ...array_map(fn (string $name) => ltrim("{$root}/{$name}", '/'), RepositoryEnvironment::USUAL_FILES),
+                ...array_merge([], ...array_map(fn (string $holder) => ComposeFiles::prefixes($holder), $modules)),
             ]));
-            $modules = [];
             $tree = $checkout($sparse, $modules);
             // The application lives in a submodule (a project of its own): that one, level by level.
             while (($holder = ComposeFiles::holder($compose, $tree['submodules'])) !== null && ! in_array($holder, $modules, true)
                 && $this->application->settings?->is_git_submodules_enabled && count($modules) < 8) {
                 $modules[] = $holder;
-                $sparse[] = $holder;
+                $sparse = array_values(array_unique([...$sparse, ...ComposeFiles::prefixes($holder)]));
                 $tree = $checkout($sparse, $modules);
             }
             $discovered = ComposeFiles::discover($tree['paths'], $compose, $tree['submodules']);
@@ -338,18 +364,25 @@ final class GitCheckout
                 $sparse = [...$sparse, ...$missing];
                 $checkout($sparse, $modules);
             }
-            // Every file in one trip to the server.
+            // The files, the merge and the end of the helper container in one trip.
             $wanted = array_values(array_unique([...($merged === [] ? [$compose] : []), ...$envFiles]));
-            $read = $wanted === [] ? [] : self::parseFiles((string) instant_remote_process([self::readFilesCommand($container, array_map(fn (string $path) => "{$repository}/{$path}", $wanted))], $server, false));
+            $command = ($wanted === [] ? 'true' : self::readFilesCommand($container, array_map(fn (string $path) => "{$repository}/{$path}", $wanted)));
+            if ($merged !== []) {
+                $files = array_map(fn (string $path) => "{$repository}/{$path}", [$compose, ...$merged]);
+                $command .= ' && echo '.escapeshellarg(self::MERGE_MARK).' && '.self::exec($container, ComposeFiles::mergeCommand(rtrim("{$repository}/{$root}", '/'), $files));
+            }
+            try {
+                $output = (string) instant_remote_process([$command.'; status=$?; docker rm -f '.escapeshellarg($container).' >/dev/null 2>&1; exit $status'], $server);
+            } catch (\Throwable $error) {
+                throw $merged === [] ? $error : new RuntimeException('Docker Compose could not merge '.implode(', ', $merged).' over '.$compose.': '.$error->getMessage(), 0, $error);
+            }
+            $removed = true;
+            [$listed, $content] = $merged === [] ? [$output, null] : array_pad(explode(self::MERGE_MARK, $output, 2), 2, '');
+            $read = self::parseFiles($listed);
             if ($merged === []) {
                 $content = $read["{$repository}/{$compose}"] ?? null;
             } else {
-                $files = array_map(fn (string $path) => "{$repository}/{$path}", [$compose, ...$merged]);
-                try {
-                    $content = (string) instant_remote_process([self::exec($container, ComposeFiles::mergeCommand(rtrim("{$repository}/{$root}", '/'), $files))], $server);
-                } catch (\Throwable $error) {
-                    throw new RuntimeException('Docker Compose could not merge '.implode(', ', $merged).' over '.$compose.': '.$error->getMessage(), 0, $error);
-                }
+                $content = trim((string) $content);
             }
             $env = [];
             foreach ($envFiles as $path) {
@@ -358,7 +391,9 @@ final class GitCheckout
 
             return ['content' => $content, 'paths' => $tree['paths'], 'submodules' => $tree['submodules'], 'merged' => $merged, 'env' => $env, 'populated' => $tree['populated']];
         } finally {
-            instant_remote_process(['docker rm -f '.escapeshellarg($container).' >/dev/null 2>&1 || true'], $server, false);
+            if (! $removed) {
+                instant_remote_process(['docker rm -f '.escapeshellarg($container).' >/dev/null 2>&1 || true'], $server, false);
+            }
         }
     }
 

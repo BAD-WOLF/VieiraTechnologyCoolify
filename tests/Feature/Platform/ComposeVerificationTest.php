@@ -168,9 +168,15 @@ it('tells what each kind of answer means for a domain', function (array $result,
     'TCP' => [['protocol' => 'tcp', 'detail' => '-ERR x', 'statuses' => []], 'error', 'does not speak HTTP on port 9000 (it answered "-ERR x")'],
     'HTTPS' => [['protocol' => 'https', 'detail' => '', 'statuses' => []], 'warning', 'speaks HTTPS on port 9000'],
     'silent' => [['protocol' => 'silent', 'detail' => '', 'statuses' => []], 'warning', 'did not answer an HTTP request'],
-    'closed' => [['protocol' => 'closed', 'detail' => '', 'statuses' => []], 'warning', 'does not listen on port 9000'],
+    'closed' => [['protocol' => 'closed', 'detail' => '', 'statuses' => []], 'warning', 'does not listen on port 9000, where the proxy sends svc.example.com: set the port in the domain'],
     'virtual host' => [['protocol' => 'http', 'detail' => '', 'statuses' => ['svc.example.com' => '404', 'localhost' => '200', 'svc' => '404']], 'warning', 'answers 404 for svc.example.com but 200 for localhost on port 9000: its HTTP server does not serve the domain'],
 ]);
+
+it('says that a port its container exposes was not listening yet, not that the domain names the wrong one', function () {
+    expect(ServiceProtocols::diagnose('svc', 8000, ['protocol' => 'closed', 'detail' => '', 'statuses' => []], ['svc.example.com'], waited: 30))->toBe([[
+        'warning', 'Service svc was not listening yet on port 8000, the port its container exposes, where the proxy sends svc.example.com, 30 seconds after it started: if it is still starting (caches, migrations...), the domain answers once it listens; if it never does, its logs tell why.',
+    ]]);
+});
 
 it('says nothing about an HTTP server that serves its domain, or that answers every name alike', function (array $statuses) {
     expect(ServiceProtocols::diagnose('svc', 80, ['protocol' => 'http', 'detail' => '', 'statuses' => $statuses], ['svc.example.com']))->toBe([]);

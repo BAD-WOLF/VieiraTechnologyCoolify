@@ -174,6 +174,35 @@ it('tells a port that never answers once the servers had the time to start', fun
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Service php-fpm does not listen on port 9001')))->toBeTrue();
 });
 
+it('tells a port its container exposes that does not listen yet from a port only the domain names', function (?int $domainPort, string $exposed, string $message) {
+    ['job' => $job] = previewJobWorld(0);
+    (fn () => $this->probe_wait = 0)->call($job);
+    $GLOBALS['probedCommands'] = [];
+    Process::fake(function (PendingProcess $process) use ($exposed) {
+        $GLOBALS['probedCommands'][] = (string) $process->command;
+        if (str_contains($process->command, 'probe-service.sh')) {
+            return Process::result(output: 'protocol closed');
+        }
+        if (str_contains($process->command, '.Config.ExposedPorts')) {
+            return Process::result(output: $exposed);
+        }
+
+        return Process::result();
+    });
+    $labels = ['traefik.enable=true', 'traefik.http.routers.http-0-app-app.rule=Host(`app.example.com`) && PathPrefix(`/`)'];
+    if ($domainPort !== null) {
+        $labels[] = "traefik.http.services.http-0-app-app.loadbalancer.server.port={$domainPort}";
+    }
+
+    previewJobCall($job, 'check_compose_routes', ['services' => ['app' => ['labels' => $labels]]], [['service' => 'app', 'name' => 'app-1', 'state' => 'running']]);
+
+    expect(collect(previewJobLog($job))->first(fn (string $line) => str_starts_with($line, 'Service app ')))->toStartWith($message);
+})->with([
+    'no port in the domain: the one it exposes' => [null, '8000/tcp ', 'Service app was not listening yet on port 8000, the port its container exposes, where the proxy sends app.example.com, 0 seconds after it started'],
+    'the port it exposes in the domain' => [8000, '8000/tcp 9000/tcp ', 'Service app was not listening yet on port 8000, the port its container exposes'],
+    'a port only the domain names' => [8001, '8000/tcp ', 'Service app does not listen on port 8001, where the proxy sends app.example.com: set the port in the domain'],
+]);
+
 it('keeps the domain of a service that answers otherwise when probed again', function () {
     $world = previewJobWorld(0);
     $job = startedJob($world);

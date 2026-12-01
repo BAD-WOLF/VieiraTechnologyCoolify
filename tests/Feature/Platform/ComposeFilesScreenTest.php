@@ -87,7 +87,7 @@ function composeNode(string $merged): void
             return Process::result(output: "100644 aa 0\tcompose.yaml\n100644 bb 0\tcompose.override.yaml\n100644 cc 0\tcompose.prod.yaml\n100644 dd 0\t.env\n--- populated submodules ---\n");
         }
         if (str_contains($command, 'config --no-interpolate')) {
-            return Process::result(output: $merged);
+            return Process::result(output: "/artifacts/compose/.env\t".base64_encode("APP_URL=https://shop.example.com\n")."\n--- merged compose file ---\n".$merged);
         }
         if (str_contains($command, 'read-files')) {
             return Process::result(output: "/artifacts/compose/compose.yaml\t".base64_encode("services:\n  app:\n    image: app\n")."\n/artifacts/compose/.env\t".base64_encode("APP_URL=https://shop.example.com\n")."\n");
@@ -147,6 +147,35 @@ it('merges the ticked files in the order of Docker Compose and reads the compose
         ->and(ComposeFiles::of($application)['merged'])->toBe(['/compose.override.yaml', '/compose.prod.yaml']);
 });
 
+it('checks the submodule of an application out at once when it knows it holds the application', function (array $holders, int $checkouts) {
+    $world = composeScreenWorld();
+    $application = $world['application'];
+    $application->forceFill(['base_directory' => '/assets/front'])->save();
+    \App\Services\Platform\ComposeAnalysis::put($application, 'holders', $holders);
+    $GLOBALS['nodeCommands'] = [];
+    Process::fake(function (PendingProcess $process) {
+        $command = (string) $process->command;
+        $GLOBALS['nodeCommands'][] = $command;
+        if (str_contains($command, 'ls-files --stage --recurse-submodules')) {
+            return Process::result(output: "100644 aa 0\tcompose.yaml\n100644 bb 0\tassets/front/compose.yaml\n--- populated submodules ---\nassets/front\n");
+        }
+        if (str_contains($command, 'read-files')) {
+            return Process::result(output: "/artifacts/compose/assets/front/compose.yaml\t".base64_encode("services:\n  front:\n    image: front\n")."\n");
+        }
+
+        return Process::result();
+    });
+
+    ComposeFiles::load($application->fresh());
+
+    expect(collect($GLOBALS['nodeCommands'])->filter(fn (string $command) => str_contains($command, 'git-checkout.sh'))->count())->toBe($checkouts)
+        ->and($application->fresh()->docker_compose_raw)->toBe("services:\n  front:\n    image: front\n")
+        ->and(\App\Services\Platform\ComposeAnalysis::fresh($application, 'holders'))->toBe(['assets/front']);
+})->with([
+    'known' => [['assets/front'], 1],
+    'found by the listing' => [[], 2],
+]);
+
 it('refuses a file that is not next to the compose file', function () {
     $world = composeScreenWorld();
     rememberRepository($world['application']);
@@ -179,7 +208,8 @@ it('runs another project of the repository as an application of its own, once', 
         ->and($created->settings->is_git_submodules_enabled)->toBeTrue()
         ->and($created->settings->is_git_lfs_enabled)->toBeFalse()
         ->and($created->environment_variables()->count())->toBe(0)
-        ->and($created->docker_compose_domains)->toBeNull();
+        ->and($created->docker_compose_domains)->toBeNull()
+        ->and(\App\Services\Platform\ComposeAnalysis::fresh($created, 'holders'))->toBe(['assets/front']);
     $page->assertRedirect(route('project.application.configuration', [
         'project_uuid' => $created->environment->project->uuid, 'environment_uuid' => $created->environment->uuid, 'application_uuid' => $created->uuid,
     ]));

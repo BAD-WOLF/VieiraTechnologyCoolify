@@ -377,9 +377,11 @@ final class ServiceProtocols
      * @param  ?string  $field  the name of the service in the settings of the application (a
      *                          preview deploys it as <name>-pr-N)
      * @param  bool  $routedByUser  whether the user routes it anyway (it keeps its domain)
+     * @param  ?int  $waited  for a port the container exposes: how long the deployment waited for
+     *                        it to listen (an application can take longer to start)
      * @return list<array{0: string, 1: string}>
      */
-    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true, ?string $field = null, bool $routedByUser = false): array
+    public static function diagnose(string $service, int $port, array $result, array $hosts, bool $unrouted = true, ?string $field = null, bool $routedByUser = false, ?int $waited = null): array
     {
         $domains = implode(', ', $hosts);
         $route = match (true) {
@@ -394,7 +396,9 @@ final class ServiceProtocols
             'fastcgi' => [['error', "Service {$service} speaks FastCGI on port {$port}, not HTTP: a domain there can only answer 502. {$route}; the HTTP server of the application reaches it at {$service}:{$port}."]],
             'tcp' => [['error', "Service {$service} does not speak HTTP on port {$port} (it answered \"{$result['detail']}\"): a domain there can only answer 502. {$route}; the other services reach it at {$service}:{$port}."]],
             'silent' => [['warning', "Service {$service} accepts connections on port {$port} but did not answer an HTTP request: check that its HTTP server listens on that port."]],
-            'closed' => [['warning', "Service {$service} does not listen on port {$port}, where the proxy sends {$domains}: set the port in the domain (http://domain:PORT) or make it listen there."]],
+            'closed' => [['warning', $waited !== null
+                ? "Service {$service} was not listening yet on port {$port}, the port its container exposes, where the proxy sends {$domains}, {$waited} seconds after it started: if it is still starting (caches, migrations...), the domain answers once it listens; if it never does, its logs tell why."
+                : "Service {$service} does not listen on port {$port}, where the proxy sends {$domains}: set the port in the domain (http://domain:PORT) or make it listen there."]],
             default => [['warning', "Service {$service} could not be probed on port {$port}."]],
         };
     }

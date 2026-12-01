@@ -241,7 +241,8 @@ it('deploys an application whose root is a submodule, with its own .env files', 
     expect($world['application']->fresh()->docker_compose_raw)->toBe(repositoryFiles()['assets/front/compose.yaml'])
         ->and($repository['next'])->toBe([])
         ->and(array_column($repository['projects'], 'root'))->toBe([''])
-        ->and($repository['environment']['files'])->toBe(['.env.production' => ['API' => 'https://api.example.com']]);
+        ->and($repository['environment']['files'])->toBe(['.env.production' => ['API' => 'https://api.example.com']])
+        ->and(\App\Services\Platform\ComposeAnalysis::fresh($world['application'], 'holders'))->toBe(['assets/front']);
 });
 
 it('does not change the variables of the application for a pull request', function () {
@@ -255,4 +256,22 @@ it('does not change the variables of the application for a pull request', functi
     expect($world['application']->fresh()->environment_variables()->where('key', 'APP_URL')->first()->value)->toBe('')
         ->and(ComposeFiles::of($world['application']->fresh()))->toBe([])
         ->and(implode("\n", previewJobLog($world['job'])))->not->toContain('Other projects');
+});
+
+it('reads the message of the commit in the repository, also for an application whose root is a submodule', function () {
+    $world = previewJobWorld(0);
+    $world['application']->forceFill(['base_directory' => '/assets/front'])->save();
+    (fn () => $this->workdir = "{$this->basedir}/assets/front")->call($world['job']);
+    $GLOBALS['nodeCommands'] = [];
+    Process::fake(function (PendingProcess $process) {
+        $GLOBALS['nodeCommands'][] = (string) $process->command;
+
+        return Process::result(output: str_contains((string) $process->command, 'git log -1') ? 'Merge pull request #76' : '');
+    });
+
+    previewJobCall($world['job'], 'clone_repository');
+    $basedir = previewJobState($world['job'], 'basedir');
+
+    expect(collect($GLOBALS['nodeCommands'])->first(fn (string $command) => str_contains($command, 'git log -1')))->toContain("cd {$basedir} && git log -1")
+        ->and(collect($GLOBALS['nodeCommands'])->contains(fn (string $command) => str_contains($command, "cd {$basedir}/assets/front && git log")))->toBeFalse();
 });
