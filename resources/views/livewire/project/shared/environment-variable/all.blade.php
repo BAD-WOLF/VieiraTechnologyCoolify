@@ -66,6 +66,7 @@
         @empty
             <div>No environment variables found.</div>
         @endforelse
+        @includeWhen($resource instanceof \App\Models\Application && $resource->build_pack === 'dockercompose', 'platform.partials.repository-environment', ['application' => $resource])
         @if ($resource->type() === 'application' && $resource->environment_variables_preview->count() > 0 && $showPreview)
             <div>
                 <h3>Preview Deployments Environment Variables</h3>

@@ -451,10 +451,7 @@ final class ServiceProtocols
     /** @param  array<string, array<string, mixed>>  $services */
     private static function store(Application $application, array $services): void
     {
-        $analysis = json_decode((string) $application->compose_analysis, true);
-        $analysis = is_array($analysis) ? $analysis : [];
-        $analysis['services'] = $services;
-        $application->forceFill(['compose_analysis' => json_encode($analysis)])->saveQuietly();
+        ComposeAnalysis::put($application, 'services', $services);
     }
 
     /**

@@ -18,12 +18,14 @@ use App\Models\StandaloneDocker;
 use App\Models\SwarmDocker;
 use App\Notifications\Application\DeploymentFailed;
 use App\Notifications\Application\DeploymentSuccess;
+use App\Services\Platform\ComposeFiles;
 use App\Services\Platform\ComposerDiagnosis;
 use App\Services\Platform\ComposeRepair;
 use App\Services\Platform\ComposeStart;
 use App\Services\Platform\GitCheckout;
 use App\Services\Platform\PlatformGate;
 use App\Services\Platform\PublicUrl;
+use App\Services\Platform\RepositoryEnvironment;
 use App\Services\Platform\RepositoryFiles;
 use App\Services\Platform\ServiceProtocols;
 use App\Traits\EnvironmentVariableAnalyzer;
@@ -190,6 +192,9 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
 
     /** Files of the repository (relative to the base directory) that the platform must not replace. */
     private array $repository_files = [];
+
+    /** @var list<string> the files of the checkout (and of its submodules), from the root of the repository */
+    private array $checkout_paths = [];
 
     /** The start of the containers is next: the files of the repository go to the server now. */
     private bool $start_with_repository_files = false;
@@ -634,13 +639,12 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             $composeFile = $this->application->parse(pull_request_id: $this->pull_request_id, preview_id: data_get($this->preview, 'id'));
             $this->generate_runtime_environment_variables();
             if (filled($this->env_filename)) {
-                $services = collect(data_get($composeFile, 'services', []));
-                $services = $services->map(function ($service, $name) {
-                    $service['env_file'] = [$this->env_filename];
-
-                    return $service;
-                });
-                $composeFile['services'] = $services->toArray();
+                // The env_file of the services that are in the repository, then the variables of the application (they win).
+                [$services, $notices] = RepositoryEnvironment::withEnvFiles(convertToArray(data_get($composeFile, 'services', [])), (string) $this->application->base_directory, $this->checkout_paths, $this->env_filename);
+                foreach ($notices as $notice) {
+                    $this->application_deployment_queue->addLogEntry($notice);
+                }
+                $composeFile['services'] = $services;
             }
             if (empty($composeFile)) {
                 $this->application_deployment_queue->addLogEntry('Failed to parse docker-compose file.');
@@ -683,10 +687,6 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                     $this->application_deployment_queue->addLogEntry("The proxy sends Host: {$host} to service {$service} (the name the browser used goes in X-Forwarded-Host).");
                 }
             }
-            if ($this->env_filename === RepositoryFiles::ENV) {
-                $composeFile = RepositoryFiles::withApplicationEnvFile(convertToArray($composeFile), '', '.env', RepositoryFiles::ENV);
-            }
-
             $yaml = Yaml::dump(convertToArray($composeFile), 10);
         }
         $this->docker_compose_base64 = base64_encode($yaml);
@@ -2346,16 +2346,56 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         return collect($files)->map(fn (string $file) => " --env-file {$directory}/{$file}")->implode('');
     }
 
-    /** The Docker Compose file of the commit being deployed, from its checkout. */
+    /**
+     * The Docker Compose file of the commit being deployed, from its checkout, merged by Docker
+     * Compose with the files chosen next to it; with the .env files of its root and what is
+     * around it (ComposeFiles::apply()).
+     */
     private function load_compose_file_from_checkout(): void
     {
-        $path = rtrim($this->workdir, '/').'/'.ltrim((string) $this->docker_compose_location, '/');
-        $encoded = instant_remote_process([GitCheckout::readCommand($this->deployment_uuid, $path)], $this->server, false);
-        $content = is_string($encoded) && $encoded !== '' ? base64_decode($encoded, true) : false;
-        if ($content === false || trim($content) === '') {
+        $base = (string) $this->application->base_directory;
+        $compose = ComposeFiles::fromRoot($base, (string) $this->docker_compose_location);
+        $tree = ComposeFiles::parseListing((string) instant_remote_process([executeInDocker($this->deployment_uuid, ComposeFiles::listCommand($this->basedir))], $this->server, false));
+        $this->checkout_paths = $tree['paths'];
+        $discovered = ComposeFiles::discover($tree['paths'], $compose, $tree['submodules']);
+        $merged = ComposeFiles::chosen(ComposeFiles::selection($this->application), $discovered['next'], $base);
+        $read = function (string $path): ?string {
+            $encoded = instant_remote_process([GitCheckout::readCommand($this->deployment_uuid, "{$this->basedir}/{$path}")], $this->server, false);
+
+            return is_string($encoded) && $encoded !== '' ? (base64_decode($encoded, true) ?: null) : null;
+        };
+        if ($merged === []) {
+            $content = $read($compose);
+        } else {
+            $files = array_map(fn (string $path) => "{$this->basedir}/{$path}", [$compose, ...$merged]);
+            $content = (string) instant_remote_process([executeInDocker($this->deployment_uuid, ComposeFiles::mergeCommand($this->workdir, $files))], $this->server);
+            $this->application_deployment_queue->addLogEntry('Merged '.implode(', ', $merged)." over {$compose} with Docker Compose, in this order (the later wins), as chosen in the configuration.");
+        }
+        if ($content === null || trim($content) === '') {
             throw new RuntimeException("Docker Compose file not found at: {$this->application->base_directory}{$this->docker_compose_location} (commit {$this->commit}). Check if you used the right extension (.yaml or .yml) in the compose file name.");
         }
-        $this->application->applyComposeFile($content);
+        if ($this->pull_request_id !== 0) {
+            // A pull request does not change the variables of the application nor what its configuration shows.
+            $this->application->applyComposeFile($content);
+
+            return;
+        }
+        $root = trim($base, '/');
+        $env = [];
+        foreach ($tree['paths'] as $path) {
+            if (RepositoryEnvironment::isEnvFile($path) && ComposeFiles::directoryOf($path) === $root) {
+                $env[basename($path)] = (string) $read($path);
+            }
+        }
+        $applied = ComposeFiles::apply($this->application, [...$tree, 'content' => $content, 'merged' => $merged, 'env' => $env]);
+        if ($applied['adopted'] !== []) {
+            $this->application_deployment_queue->addLogEntry('The variables '.implode(', ', $applied['adopted']).' of the compose file have the values of the .env of the repository, as Docker Compose gives them: change them in Environment Variables and yours win.');
+        }
+        if ($applied['projects'] !== []) {
+            $this->application_deployment_queue->addLogEntry('Other projects in the repository, each with its own root, compose and .env files: '
+                .collect($applied['projects'])->map(fn (array $project) => $project['root'].($project['submodule'] !== null ? ' (submodule)' : ''))->implode(', ')
+                .'. They are not part of this application: deploy one too from Configuration, Other projects of the repository.');
+        }
     }
 
     private function cleanup_git()

@@ -475,6 +475,29 @@ it('checks out only the paths that were asked for', function () {
         ->and(file_get_contents("$dest/app/docker-compose.yaml"))->toBe("services: {}\n");
 });
 
+it('checks out, with only some paths, the submodules asked for and those that hold them', function () {
+    $area = gitArea();
+    gitRepo($area, 'owner/deep.git', ['compose.yaml' => "services: {}\n", '.env' => "A=1\n"]);
+    gitRepo($area, 'owner/middle.git', ['middle.txt' => 'middle']);
+    gitSubmodule($area, 'owner/middle.git', 'deep', 'owner/deep.git', '../deep.git');
+    gitRepo($area, 'owner/other.git', ['other.txt' => 'other']);
+    gitRepo($area, 'owner/app.git', ['compose.yaml' => "services: {}\n", 'big.txt' => 'big'], ['uploadpack.allowFilter' => 'true']);
+    gitSubmodule($area, 'owner/app.git', 'middle', 'owner/middle.git', '../middle.git');
+    gitSubmodule($area, 'owner/app.git', 'other', 'owner/other.git', '../other.git');
+    $base = gitHttpServer($area);
+    $dest = "{$area['dir']}/artifacts/compose";
+
+    [$exit, $out, $err] = gitCheckout($area, $dest, [
+        'GC_URL' => "{$base}owner/app.git", 'GC_DEPTH' => '1', 'GC_SPARSE' => "/compose.yaml\n/.gitmodules\n/middle/deep\n/middle",
+        'GC_SUBMODULES' => '1', 'GC_SUBMODULE_PATHS' => 'middle/deep',
+    ]);
+
+    expect($exit)->toBe(0, $err)
+        ->and(checkoutFiles($dest))->toBe(['.gitmodules', 'compose.yaml', 'middle/.git', 'middle/.gitmodules', 'middle/deep/.env', 'middle/deep/.git', 'middle/deep/compose.yaml', 'middle/middle.txt'])
+        ->and($out)->toContain('Submodule middle/deep: ')
+        ->and($out)->not->toContain('Submodule other');
+});
+
 it('uses the SSH port of a host only for that host', function () {
     gitRequire('/usr/sbin/sshd', 'ssh-keygen');
     $area = gitArea();

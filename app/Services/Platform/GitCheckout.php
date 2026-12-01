@@ -63,18 +63,23 @@ final class GitCheckout
         $application = $this->application;
         $settings = $application->settings;
         $sparse = array_values(array_filter($options['sparse'] ?? [], fn ($path) => $path !== ''));
+        // Of a partial checkout, only these submodules (with every file), when the application checks submodules out.
+        $submodules = $sparse === [] ? [] : array_values(array_filter($options['submodules'] ?? [], fn ($path) => $path !== ''));
         $config = [
             'GC_BRANCH' => (string) $application->git_branch,
             'GC_COMMIT' => self::commit($options['commit'] ?? null),
             'GC_DEPTH' => ($settings?->is_git_shallow_clone_enabled || $sparse !== []) ? '1' : '',
             'GC_SPARSE' => implode("\n", $sparse),
-            'GC_SUBMODULES' => ($sparse === [] && $settings?->is_git_submodules_enabled) ? '1' : '0',
+            'GC_SUBMODULES' => (($sparse === [] || $submodules !== []) && $settings?->is_git_submodules_enabled) ? '1' : '0',
             'GC_LFS' => ($sparse === [] && $settings?->is_git_lfs_enabled) ? '1' : '0',
             'GC_MODE' => 'public',
             'GC_KNOWN_HOSTS' => self::DIR.'/known_hosts',
             'GC_PINNED_HOSTS' => self::DIR.'/pinned_known_hosts',
             'GC_HOST_KEYS_HINT' => 'If the host really changed its key (confirm it with whoever runs it), forget the trusted SSH host keys on the Source page of the application and deploy again. The keys GitHub, GitLab and Bitbucket publish are pinned.',
         ];
+        if ($submodules !== []) {
+            $config['GC_SUBMODULE_PATHS'] = implode("\n", $submodules);
+        }
         if (isset($options['resolve'])) {
             $config['GC_RESOLVE'] = $options['resolve'];
         }
@@ -238,6 +243,82 @@ final class GitCheckout
             $content = instant_remote_process([self::readCommand($container, "/artifacts/compose{$path}")], $server, false);
 
             return $content === null || $content === '' ? null : base64_decode($content, true);
+        } finally {
+            instant_remote_process(['docker rm -f '.escapeshellarg($container).' >/dev/null 2>&1 || true'], $server, false);
+        }
+    }
+
+    /**
+     * What "Load Compose file" reads, at the tip of the branch, in a short-lived helper container
+     * on $server: the compose file of the application, merged by Docker Compose with the files
+     * the user chose next to it; the files of the repository (the other compose files, the
+     * projects of other roots); the .env files of the base directory, its root. Only those files
+     * are fetched, with the submodule that holds the application, if any: the files of the other
+     * submodules are seen by the deployments, which check them out.
+     *
+     * @param  list<string>  $extra  the files chosen to merge over $location, from the base directory
+     * @return array{content: ?string, paths: list<string>, submodules: list<string>, merged: list<string>, env: array<string, string>, populated: list<string>}
+     */
+    public function readComposeContext(Server $server, string $baseDirectory, string $location, array $extra): array
+    {
+        $compose = ComposeFiles::fromRoot($baseDirectory, $location);
+        $root = trim($baseDirectory, '/');
+        $repository = '/artifacts/compose';
+        $container = 'hostrema-git-'.new Cuid2;
+        $helper = config('constants.coolify.helper_image').':'.instanceSettings()->helper_version;
+        // At most fifteen minutes: the container goes away even if this request dies.
+        instant_remote_process(['docker run -d --rm --name '.escapeshellarg($container).' --entrypoint sleep '.escapeshellarg($helper).' 900'], $server);
+        try {
+            $checkout = function (array $paths, array $submodules) use ($server, $container, $repository): array {
+                $this->install($server, $container, $this->settings(['sparse' => array_map(fn (string $path) => "/{$path}", $paths), 'submodules' => $submodules]));
+                try {
+                    instant_remote_process([self::checkoutCommand($container, $repository)], $server);
+                } finally {
+                    $this->rememberFrom($server, $container);
+                }
+
+                return ComposeFiles::parseListing((string) instant_remote_process([self::exec($container, ComposeFiles::listCommand($repository))], $server, false));
+            };
+            // The listing comes without the contents of the files: what to fetch is known after it.
+            $sparse = [$compose, '.gitmodules'];
+            $modules = [];
+            $tree = $checkout($sparse, $modules);
+            // The application lives in a submodule (a project of its own): that one, level by level.
+            while (($holder = ComposeFiles::holder($compose, $tree['submodules'])) !== null && ! in_array($holder, $modules, true)
+                && $this->application->settings?->is_git_submodules_enabled && count($modules) < 8) {
+                $modules[] = $holder;
+                $sparse[] = $holder;
+                $tree = $checkout($sparse, $modules);
+            }
+            $discovered = ComposeFiles::discover($tree['paths'], $compose, $tree['submodules']);
+            $merged = ComposeFiles::chosen($extra, $discovered['next'], $baseDirectory);
+            $envFiles = array_values(array_filter($tree['paths'], fn (string $path) => RepositoryEnvironment::isEnvFile($path) && ComposeFiles::directoryOf($path) === $root));
+            $missing = array_values(array_filter([...$merged, ...$envFiles], fn (string $path) => ! in_array($path, $sparse, true) && ComposeFiles::holder($path, $modules) === null));
+            if ($missing !== []) {
+                $sparse = [...$sparse, ...$missing];
+                $checkout($sparse, $modules);
+            }
+            $read = function (string $path) use ($server, $container, $repository): ?string {
+                $content = instant_remote_process([self::readCommand($container, "{$repository}/{$path}")], $server, false);
+
+                return $content === null || $content === '' ? null : (base64_decode($content, true) ?: null);
+            };
+            if ($merged === []) {
+                $content = $read($compose);
+            } else {
+                $files = array_map(fn (string $path) => "{$repository}/{$path}", [$compose, ...$merged]);
+                try {
+                    $content = (string) instant_remote_process([self::exec($container, ComposeFiles::mergeCommand(rtrim("{$repository}/{$root}", '/'), $files))], $server);
+                } catch (\Throwable $error) {
+                    throw new RuntimeException('Docker Compose could not merge '.implode(', ', $merged).' over '.$compose.': '.$error->getMessage(), 0, $error);
+                }
+            }
+            $env = [];
+            foreach ($envFiles as $path) {
+                $env[basename($path)] = (string) $read($path);
+            }
+
+            return ['content' => $content, 'paths' => $tree['paths'], 'submodules' => $tree['submodules'], 'merged' => $merged, 'env' => $env, 'populated' => $tree['populated']];
         } finally {
             instant_remote_process(['docker rm -f '.escapeshellarg($container).' >/dev/null 2>&1 || true'], $server, false);
         }

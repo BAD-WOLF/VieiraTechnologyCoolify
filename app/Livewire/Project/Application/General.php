@@ -13,6 +13,7 @@ use Visus\Cuid2\Cuid2;
 
 class General extends Component
 {
+    use \App\Livewire\Platform\Concerns\ChoosesComposeFiles;
     use \App\Livewire\Platform\Concerns\RoutesComposeServices;
     use AuthorizesRequests;
 

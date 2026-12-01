@@ -9,6 +9,7 @@
 use App\Models\Application;
 use App\Models\ApplicationSetting;
 use App\Services\Platform\GitCheckout;
+use App\Services\Platform\RepositoryEnvironment;
 use App\Services\Platform\RepositoryFiles;
 use Illuminate\Support\Facades\File;
 use Symfony\Component\Process\Process;
@@ -82,23 +83,28 @@ it('puts the generated Docker Compose file next to the repository\'s, under a re
     'pull request' => ['/docker-compose.yaml', 7, '/.hostrema-compose-pr-7.yaml'],
 ]);
 
-it('loads the environment file of the application after the repository\'s, where a service loads .env', function () {
-    $compose = ['services' => [
+it('loads the environment file of the application after the env_file of each service, so its values win', function () {
+    $services = [
         'web' => ['env_file' => '.env'],
-        'worker' => ['env_file' => ['./.env', 'worker.env']],
-        'long' => ['env_file' => [['path' => '../.env', 'required' => true]]],
+        'worker' => ['env_file' => ['./.env', 'worker.env', '.env.local']],
+        'long' => ['env_file' => [['path' => '../.env', 'required' => true], ['path' => 'optional.env', 'required' => false]]],
         'db' => ['image' => 'mysql'],
-    ]];
+    ];
+    $paths = ['.env', 'worker.env', 'deploy/.env', 'deploy/worker.env'];
 
-    $root = RepositoryFiles::withApplicationEnvFile($compose, '', '.env', RepositoryFiles::ENV);
-    $nested = RepositoryFiles::withApplicationEnvFile($compose, 'deploy', '.env', RepositoryFiles::ENV);
+    [$root, $rootNotices] = RepositoryEnvironment::withEnvFiles($services, '/', $paths, RepositoryFiles::ENV);
+    [$nested] = RepositoryEnvironment::withEnvFiles($services, '/deploy', $paths, RepositoryFiles::ENV);
 
-    expect($root['services']['web']['env_file'])->toBe(['.env', '.hostrema.env'])
-        ->and($root['services']['worker']['env_file'])->toBe(['./.env', '.hostrema.env', 'worker.env'])
-        ->and($root['services']['long']['env_file'])->toBe([['path' => '../.env', 'required' => true]])
-        ->and($root['services']['db'])->toBe(['image' => 'mysql'])
-        ->and($nested['services']['long']['env_file'])->toBe([['path' => '../.env', 'required' => true], '../.hostrema.env'])
-        ->and($nested['services']['web']['env_file'])->toBe(['.env']);
+    expect($root['web']['env_file'])->toBe(['.env', '.hostrema.env'])
+        ->and($root['worker']['env_file'])->toBe(['./.env', 'worker.env', '.hostrema.env'])
+        ->and($root['long']['env_file'])->toBe([['path' => 'optional.env', 'required' => false], '.hostrema.env'])
+        ->and($root['db'])->toBe(['image' => 'mysql', 'env_file' => ['.hostrema.env']])
+        ->and($rootNotices)->toBe([
+            'Service worker: env_file .env.local is not in the repository at this commit (it exists only where the repository was cloned by hand): not loaded. Set its variables in Environment Variables.',
+            'Service long: env_file ../.env is not in the repository at this commit (it exists only where the repository was cloned by hand): not loaded. Set its variables in Environment Variables.',
+        ])
+        ->and($nested['long']['env_file'])->toBe([['path' => '../.env', 'required' => true], ['path' => 'optional.env', 'required' => false], '.hostrema.env'])
+        ->and($nested['web']['env_file'])->toBe(['.env', '.hostrema.env']);
 });
 
 it('copies the repository from a container that sees only the directory of the application', function () {

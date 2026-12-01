@@ -252,6 +252,7 @@
                                             id="application.docker_compose_location" label="Docker Compose Location"
                                             helper="It is calculated together with the Base Directory:<br><span class='dark:text-warning'>{{ Str::start($application->base_directory . $application->docker_compose_location, '/') }}</span>" />
                                     </div>
+                                    @include('platform.partials.compose-files')
                                     <div class="w-96">
                                         <x-forms.checkbox instantSave
                                             id="application.settings.is_preserve_repository_enabled"

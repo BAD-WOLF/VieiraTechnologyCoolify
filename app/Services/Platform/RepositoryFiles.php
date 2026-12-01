@@ -74,35 +74,6 @@ final class RepositoryFiles
     }
 
     /**
-     * Services that load the repository's environment file also load the application's, after
-     * it: its values still win, as when it replaced the repository's file.
-     *
-     * @param  string  $repositoryEnv  path relative to the base directory, e.g. ".env"
-     * @param  string  $applicationEnv  path relative to the base directory
-     */
-    public static function withApplicationEnvFile(array $compose, string $composeDirectory, string $repositoryEnv, string $applicationEnv): array
-    {
-        $relative = self::relative(trim($composeDirectory, '/'), $applicationEnv);
-        foreach ((array) ($compose['services'] ?? []) as $service => $definition) {
-            if (! is_array($definition) || ! isset($definition['env_file'])) {
-                continue;
-            }
-            $files = is_array($definition['env_file']) ? array_values($definition['env_file']) : [$definition['env_file']];
-            $result = [];
-            foreach ($files as $file) {
-                $result[] = $file;
-                $path = is_array($file) ? ($file['path'] ?? null) : $file;
-                if (is_string($path) && self::normalize(trim($composeDirectory, '/').'/'.$path) === self::normalize($repositoryEnv)) {
-                    $result[] = $relative;
-                }
-            }
-            $compose['services'][$service]['env_file'] = $result;
-        }
-
-        return $compose;
-    }
-
-    /**
      * Command (run on the server) that copies the checkout of $helper into $directory from a
      * throwaway container that mounts only $directory.
      */
@@ -314,18 +285,5 @@ final class RepositoryFiles
         }
 
         return implode('/', $parts);
-    }
-
-    /** $to (relative to the base directory) as seen from $from. */
-    private static function relative(string $from, string $to): string
-    {
-        $from = $from === '' ? [] : explode('/', (string) self::normalize($from));
-        $to = explode('/', (string) self::normalize($to));
-        while ($from !== [] && $to !== [] && $from[0] === $to[0]) {
-            array_shift($from);
-            array_shift($to);
-        }
-
-        return implode('/', [...array_fill(0, count($from), '..'), ...($to === [] ? ['.'] : $to)]) ?: '.';
     }
 }

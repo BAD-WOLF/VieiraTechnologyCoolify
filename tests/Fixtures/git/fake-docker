@@ -48,6 +48,13 @@ exec)
 container)
     [ "${2:-}" = inspect ] && [ -d "$(container_dir "${3:-}")" ]
     ;;
+compose)
+    # "docker compose ... config" of Load Compose file, run in a container: the real Docker
+    # Compose ($FAKE_DOCKER_COMPOSE), which needs no daemon for it.
+    shift
+    [ -n "${FAKE_DOCKER_COMPOSE:-}" ] && [ -x "$FAKE_DOCKER_COMPOSE" ] || { echo 'fake docker: Docker Compose is not installed here' >&2; exit 2; }
+    exec "$FAKE_DOCKER_COMPOSE" "$@"
+    ;;
 rm)
     [ "${2:-}" = -f ] || exit 2
     rm -rf -- "$(container_dir "$3")"

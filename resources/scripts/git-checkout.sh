@@ -15,6 +15,8 @@
 #   GC_DEPTH          "1" for a shallow clone
 #   GC_SPARSE         paths to check out, one per line (empty: every file)
 #   GC_SUBMODULES     "1" to check out the submodules
+#   GC_SUBMODULE_PATHS  only these submodules (paths from the root of the repository, one per
+#                     line), with the submodules that hold them: the others stay out
 #   GC_LFS            "1" to download the Git LFS objects
 #   GC_MODE           public | token | key
 #   GC_TOKEN_FILE     (token) file with the access token
@@ -60,6 +62,7 @@ fi
 GC_BRANCH=${GC_BRANCH:-}
 GC_COMMIT=${GC_COMMIT:-}
 GC_FETCH_REF=${GC_FETCH_REF:-}
+GC_SUBMODULE_PATHS=${GC_SUBMODULE_PATHS:-}
 GC_CHECKOUT_REF=${GC_CHECKOUT_REF:-}
 GC_DEPTH=${GC_DEPTH:-}
 GC_SPARSE=${GC_SPARSE:-}
@@ -345,6 +348,21 @@ submodule_names() {
         sed -e 's/^submodule\.//' -e 's/\.path$//'
 }
 
+# A submodule (path from the root) GC_SUBMODULE_PATHS asks for, or that holds one it asks for.
+submodule_wanted() {
+    local wanted
+    [ -n "$GC_SUBMODULE_PATHS" ] || return 0
+    while IFS= read -r wanted; do
+        wanted=${wanted#/}
+        wanted=${wanted%/}
+        [ -n "$wanted" ] || continue
+        if [ "$1" = "$wanted" ] || [[ $wanted == "$1/"* ]]; then
+            return 0
+        fi
+    done <<<"$GC_SUBMODULE_PATHS"
+    return 1
+}
+
 checkout_submodules() {
     local root=$1 dir name path url update relative
     local -a queue=("$root") next
@@ -364,6 +382,7 @@ checkout_submodules() {
                 [ -n "$name" ] || continue
                 path=$(git -C "$dir" config --file .gitmodules --get "submodule.$name.path")
                 url=$(git -C "$dir" config --file .gitmodules --get "submodule.$name.url")
+                submodule_wanted "${relative:+$relative/}$path" || continue
                 update=$(git -C "$dir" config --file .gitmodules --get "submodule.$name.update" || true)
                 if [ "$update" = none ]; then
                     say "Submodule ${relative:+$relative/}$path: skipped (update = none)."

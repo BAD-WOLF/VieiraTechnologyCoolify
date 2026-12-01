@@ -1062,21 +1062,15 @@ class Application extends BaseModel
         if ($isInit && $this->docker_compose_raw) {
             return;
         }
-        $workdir = rtrim($this->base_directory, '/');
-        $composeFile = $this->docker_compose_location;
         try {
-            // Only this file, at the tip of the branch, in a short-lived helper container: the same
-            // transport, credentials and SSH host keys as the deployments.
-            $composeFileContent = \App\Services\Platform\GitCheckout::for($this)->readFile($this->destination->server, $workdir.$composeFile);
+            // At the tip of the branch, in a short-lived helper container (the same transport,
+            // credentials and SSH host keys as the deployments), merged with the compose files
+            // chosen next to it.
+            return \App\Services\Platform\ComposeFiles::load($this);
         } finally {
             $this->docker_compose_location = $initialDockerComposeLocation;
             $this->save();
         }
-        if (! $composeFileContent) {
-            throw new \RuntimeException("Docker Compose file not found at: $workdir$composeFile<br><br>Check if you used the right extension (.yaml or .yml) in the compose file name.");
-        }
-
-        return $this->applyComposeFile($composeFileContent);
     }
 
     /**

@@ -420,7 +420,10 @@ temporário que só vira o diretório do deploy quando está completo:
 - O compose gerado fica ao lado do seu, como `.hostrema-compose.yaml` (mesmos caminhos relativos); seu
   `docker-compose.yml`/`.yaml`, o `README.md` e o `.env` ficam como estão no commit. Se o repositório
   tem `.env`, as variáveis da aplicação vão para `.hostrema.env`, que o Docker Compose lê depois do seu
-  (os valores da aplicação continuam valendo), também onde um serviço carrega `.env`.
+  (os valores da aplicação continuam valendo). Cada serviço carrega os seus `env_file` que estão no
+  repositório, na ordem dele, e por último o arquivo das variáveis da aplicação (elas vencem; o
+  `environment:` do serviço vence todos, como no Docker Compose). Um `env_file` que não está no commit
+  (um `.env.local` que só existe onde o repositório foi clonado à mão) não é carregado, e o log diz qual.
 - Os arquivos vão para o servidor só quando os containers novos vão subir (um deploy que falha não mexe
   nos arquivos dos que estão rodando), por um container descartável que só enxerga o diretório da
   aplicação. Saem os arquivos do deploy anterior que o commit não tem mais; os que a aplicação gravou lá
@@ -434,6 +437,36 @@ temporário que só vira o diretório do deploy quando está completo:
   "delete configurations" está marcado.
 - Com servidor de build, o checkout fica no servidor de build: "Preserve Repository" não copia os
   arquivos para o servidor onde a aplicação roda, e o log diz isso.
+
+### Docker Compose: outros arquivos compose, outros projetos e os `.env` da raiz
+
+- Ao ler o compose ("Load/Reload Compose File") e a cada deploy, a plataforma lista os outros arquivos
+  compose do diretório do compose da aplicação (`compose.override.yaml`, `compose.prod.yaml`...). Em
+  Configuration a pessoa marca os que quer; o próprio Docker Compose os mescla sobre o compose da
+  aplicação, na ordem dele (o override primeiro, depois em ordem alfabética; o último vence), como
+  `docker compose -f a -f b` (`config --no-interpolate --no-path-resolution --no-normalize`: `${VAR}` e
+  caminhos relativos ficam para o deploy). Sem nada marcado, só o compose da aplicação, como antes,
+  inclusive sem o `compose.override.yaml` que o `docker compose up` de um computador mescla sozinho. Um
+  arquivo marcado que saiu do repositório deixa de ser mesclado; pull requests usam a mesma escolha.
+- Outro diretório com um compose próprio (`compose.yaml`, `docker-compose.yml`...) é outro projeto, com
+  raiz, compose e `.env` próprios (monorepo, submódulo): aparece em "Other projects of the repository"
+  e, com "Run it too", vira outra aplicação no mesmo ambiente (mesmo repositório, branch, fonte e
+  servidor; a raiz como diretório base; submódulos ligados quando o projeto está num), sem copiar
+  variáveis nem domínios. O plano da equipe vale como para qualquer aplicação nova. Nunca é mesclado
+  nesta. "Load Compose File" busca só os arquivos que usa e só o submódulo da própria aplicação; os
+  projetos dentro de outros submódulos aparecem depois de um deploy, que baixa os submódulos.
+- O Docker Compose preenche `${VAR}` do compose com as variáveis da aplicação, depois com o `.env` da
+  raiz, depois com o padrão do arquivo. As variáveis que o compose cria começam com o valor do `.env`
+  (antes do padrão), como o Docker Compose usaria (entre aspas simples, literal; em várias linhas,
+  multiline), e acompanham o `.env` até a pessoa mudá-las: aí o valor dela vence. Antes ficavam vazias
+  ou com o padrão e, lidas depois do `.env`, escondiam o valor do repositório.
+- Environment Variables mostra, em "From the repository" (só leitura, segredos ocultos), de onde vem
+  cada `${VAR}` e, para cada serviço que nomeia o ambiente (`APP_ENV`, `NODE_ENV`, `RAILS_ENV`,
+  `RACK_ENV`), os `.env` que a aplicação carrega para ele, na ordem (`.env`, `.env.local` (não em
+  `test`), `.env.<ambiente>`, `.env.<ambiente>.local`; o último vence; as variáveis da aplicação e o
+  `environment:` do serviço vencem todos), com o arquivo de cada valor e as variáveis que só arquivos
+  não carregados definem (`FRONTEND_UI_DOMAIN` só em `.env.dev` com `APP_ENV=prod`, por exemplo). A
+  hierarquia da aplicação não muda: os arquivos ficam como estão no commit.
 
 ### Servidores acessados sem root
 

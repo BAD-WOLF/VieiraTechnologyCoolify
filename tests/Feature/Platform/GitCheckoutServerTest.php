@@ -65,8 +65,9 @@ function checkoutServer(array $area): array
     File::ensureDirectoryExists($containers);
     copy(base_path('tests/Fixtures/git/fake-docker'), "$bin/docker");
     chmod("$bin/docker", 0755);
+    $compose = collect(['/usr/libexec/docker/cli-plugins/docker-compose', '/usr/local/lib/docker/cli-plugins/docker-compose', '/usr/lib/docker/cli-plugins/docker-compose'])->first(fn (string $binary) => is_executable($binary));
     $ssh = gitSshServer($area, [
-        "SetEnv PATH=$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin FAKE_DOCKER_ROOT=$containers",
+        "SetEnv PATH=$bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin FAKE_DOCKER_ROOT=$containers".($compose ? " FAKE_DOCKER_COMPOSE=$compose" : ''),
         // scp copies over SFTP.
         'Subsystem sftp internal-sftp',
     ]);
@@ -90,7 +91,7 @@ function checkoutServer(array $area): array
         'team_id' => $team->id, 'private_key_id' => $key->id,
     ]);
 
-    return ['ssh' => $ssh, 'server' => $server, 'team' => $team, 'containers' => $containers];
+    return ['ssh' => $ssh, 'server' => $server, 'team' => $team, 'containers' => $containers, 'compose' => $compose];
 }
 
 function checkoutServerApplication(array $world, array $attributes): Application
@@ -122,6 +123,58 @@ it('reads the Docker Compose file through the server in a short-lived container'
         ->and($calls)->toContain('run -d --rm --name hostrema-git-')
         ->and($calls)->toContain('cp - hostrema-git-')
         ->and(glob('/tmp/hostrema-git-*.tar'))->toBe([]);
+});
+
+it('merges the chosen compose files with Docker Compose in the container, with the .env files of the root', function () {
+    $area = gitArea();
+    $world = checkoutServer($area);
+    if (! $world['compose']) {
+        $this->markTestSkipped('Docker Compose is not installed here.');
+    }
+    gitRepo($area, 'owner/app.git', [
+        'compose.yaml' => "services:\n  app:\n    image: app\n    environment:\n      APP_ENV: prod\n      APP_URL: \${APP_URL}\n    volumes:\n      - ./public:/srv/public\n",
+        'compose.override.yaml' => "services:\n  app:\n    environment:\n      APP_ENV: dev\n",
+        'compose.prod.yaml' => "services:\n  app:\n    environment:\n      APP_ENV: production\n",
+        '.env' => "APP_URL=https://app.example.com\n",
+        '.env.dev' => "ONLY_DEV=1\n",
+        'big.txt' => str_repeat('x', 1000),
+    ], ['uploadpack.allowFilter' => 'true']);
+    $base = gitHttpServer($area);
+    $application = checkoutServerApplication($world, ['git_repository' => "{$base}owner/app.git", 'docker_compose_location' => '/compose.yaml']);
+
+    $context = GitCheckout::for($application)->readComposeContext($world['server'], '/', '/compose.yaml', ['/compose.override.yaml']);
+    $merged = Symfony\Component\Yaml\Yaml::parse((string) $context['content']);
+
+    expect(\App\Services\Platform\RepositoryEnvironment::serviceEnvironment($merged['services']['app']))->toBe(['APP_ENV' => 'dev', 'APP_URL' => '${APP_URL}'])
+        ->and(data_get($merged, 'services.app.volumes.0.source'))->toBe('./public')
+        ->and($context['merged'])->toBe(['compose.override.yaml'])
+        ->and($context['env'])->toBe(['.env' => "APP_URL=https://app.example.com\n", '.env.dev' => "ONLY_DEV=1\n"])
+        ->and($context['paths'])->toContain('big.txt', 'compose.prod.yaml')
+        ->and(glob("{$world['containers']}/containers/*"))->toBe([]);
+});
+
+it('reads the compose file of an application whose root is a submodule, checking out only that one', function () {
+    $area = gitArea();
+    $world = checkoutServer($area);
+    gitRepo($area, 'owner/front.git', ['compose.yaml' => "services:\n  front:\n    build: .\n", '.env.production' => "API=https://api.example.com\n"]);
+    gitRepo($area, 'owner/docs.git', ['Home.md' => 'docs']);
+    gitRepo($area, 'owner/app.git', ['compose.yaml' => "services:\n  app:\n    image: app\n"], ['uploadpack.allowFilter' => 'true']);
+    gitSubmodule($area, 'owner/app.git', 'assets/front', 'owner/front.git', '../front.git');
+    gitSubmodule($area, 'owner/app.git', 'docs', 'owner/docs.git', '../docs.git');
+    $base = gitHttpServer($area);
+    $application = checkoutServerApplication($world, ['git_repository' => "{$base}owner/app.git", 'base_directory' => '/assets/front', 'docker_compose_location' => '/compose.yaml']);
+
+    $context = GitCheckout::for($application)->readComposeContext($world['server'], '/assets/front', '/compose.yaml', []);
+
+    expect($context['content'])->toBe("services:\n  front:\n    build: .\n")
+        ->and($context['populated'])->toBe(['assets/front'])
+        ->and($context['submodules'])->toEqualCanonicalizing(['assets/front', 'docs'])
+        ->and($context['env'])->toBe(['.env.production' => "API=https://api.example.com\n"])
+        ->and(\App\Services\Platform\ComposeFiles::discover($context['paths'], 'assets/front/compose.yaml', $context['submodules'])['projects'][0]['root'])->toBe('');
+
+    $application->settings->forceFill(['is_git_submodules_enabled' => false])->save();
+    expect(GitCheckout::for($application->fresh())->readComposeContext($world['server'], '/assets/front', '/compose.yaml', [])['content'])->toBeNull()
+        ->and(fn () => \App\Services\Platform\ComposeFiles::load($application->fresh()))->toThrow(RuntimeException::class, 'Docker Compose file not found at: /assets/front/compose.yaml');
 });
 
 it('reports a Docker Compose file that is not in the repository', function () {
