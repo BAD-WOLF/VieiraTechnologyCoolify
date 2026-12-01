@@ -57,6 +57,12 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
     };
     // Within the 15 minutes of the test, so a line that never comes is reported.
     const logged = (text: RegExp) => explained(`the deployment log line ${text}`, () => expect(page.getByText(text).first()).toBeVisible({ timeout: 6 * 60_000 }));
+    // The page stops refreshing the log once it sees the deployment over, and the deployment
+    // writes its last lines after that: once it is over, the page is loaded again with all of them.
+    const finished = async () => {
+        await explained('the end of the deployment', () => expect(page.getByText(/Deployment is\s+(Finished|Failed)/).first()).toBeVisible({ timeout: 6 * 60_000 }));
+        await page.reload();
+    };
 
     try {
         await test.step('signs up and pays the cheapest plan', async () => {
@@ -140,6 +146,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await logged(/Started nginx again with the Host its HTTP server serves\./);
             await logged(/Service php-fpm: \/app\/vendor\/autoload\.php does not exist in the container/);
             await logged(/Composer 2 cannot install: ocramius\/package-versions 1\.4\.2 \(composer-plugin-api \^1\.0\.0\), symfony\/flex v1\.5\.3/);
+            await finished();
             await logged(/Gracefully shutting down build container/);
             await expect(page.getByText(/The image was built and the containers were created, but/)).toHaveCount(0);
             // phpMyAdmin (Apache) speaks HTTP however slowly it answers, read by the commands of
@@ -187,6 +194,7 @@ test('a customer on the cheapest plan deploys a Docker Compose project as it is 
             await page.getByRole('button', { name: /^(Redeploy|Deploy)$/ }).first().click();
             await explained('opening the deployment', () => page.waitForURL(/\/deployment\/[^/]+$/, { timeout: 60_000 }));
             await logged(/Service nginx answers 404 for .* but \d{3} for localhost on port 80: its HTTP server does not serve the domain .* set "Host sent to nginx" to localhost/);
+            await finished();
             await logged(/Gracefully shutting down build container/);
             await expect(page.getByText(new RegExp(`${fixed}: service nginx`))).toHaveCount(0);
             await expect(page.getByText(/The proxy sends Host: localhost to service nginx/)).toHaveCount(0);
