@@ -124,6 +124,59 @@ it('merges the chosen files with Docker Compose, gives ${VAR} the value of the .
         ->and($log)->toContain('Other projects in the repository, each with its own root, compose and .env files: assets/front (submodule).');
 });
 
+it('reads the merged compose file in the syntax Docker Compose writes: long ports, volumes and dependencies', function () {
+    $world = previewJobWorld(0);
+    deployingCompose($world);
+    $world['application']->forceFill(['docker_compose_extra_files' => json_encode(['/compose.override.yaml'])])->save();
+    $merged = <<<'YAML'
+networks:
+  backend:
+    name: backend_network
+services:
+  app:
+    build:
+      args:
+        NO_DEV: "0"
+      context: .
+    depends_on:
+      database:
+        condition: service_healthy
+        required: true
+    environment:
+      - APP_ENV=dev
+    networks:
+      backend: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "8000"
+        target: 8000
+    volumes:
+      - bind:
+          create_host_path: true
+        source: ./src
+        target: /app/src
+        type: bind
+  database:
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-app}
+    image: postgres:16-alpine
+    networks:
+      backend: null
+    ports:
+      - mode: ingress
+        protocol: tcp
+        published: "5432"
+        target: 5432
+YAML;
+    checkoutOnNode(repositoryFiles(), [], [], $merged);
+
+    previewJobCall($world['job'], 'load_compose_file_from_checkout');
+
+    expect($world['application']->fresh()->docker_compose_raw)->toBe(trim($merged))
+        ->and(isDatabaseImage('postgres:16-alpine', Symfony\Component\Yaml\Yaml::parse($merged)['services']['database']))->toBeTrue();
+});
+
 it('reads the compose file alone when nothing is chosen, as before', function () {
     $world = previewJobWorld(0);
     deployingCompose($world);

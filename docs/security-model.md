@@ -137,11 +137,11 @@ Mudanças em arquivos originais que não são só ganchos:
 - `app/Models`: `Application.php` (+50/-466), `PrivateKey.php` (+1/-1), `Service.php` (+8/-1)
 - `app/Traits`: `ExecuteRemoteCommand.php` (+4/-3), `SshRetryable.php` (+1/-1)
 - `app/View`: `Components/Services/Links.php` (+5/-5)
-- `bootstrap`: `helpers/parsers.php` (+5/-4), `helpers/remoteProcess.php` (+10/-0), `helpers/shared.php` (+6/-6), `helpers/subscriptions.php` (+3/-0), `helpers/sudo.php` (+68/-23)
+- `bootstrap`: `helpers/docker.php` (+2/-1), `helpers/parsers.php` (+5/-4), `helpers/remoteProcess.php` (+10/-0), `helpers/shared.php` (+6/-6), `helpers/subscriptions.php` (+3/-0), `helpers/sudo.php` (+68/-23)
 - `config`: `app.php` (+2/-1), `constants.php` (+1/-1)
 - `resources`: `views/auth/register.blade.php` (+1/-0), `views/components/applications/links.blade.php` (+7/-7), `views/components/navbar.blade.php` (+34/-2), `views/components/settings/sidebar.blade.php` (+4/-2), `views/components/toast.blade.php` (+3/-2), `views/layouts/app.blade.php` (+8/-0), `views/layouts/base.blade.php` (+8/-8), `views/livewire/dashboard.blade.php` (+5/-1), `views/livewire/project/application/general.blade.php` (+10/-1), `views/livewire/project/application/source.blade.php` (+1/-0), `views/livewire/project/clone-me.blade.php` (+1/-1), `views/livewire/project/new/select.blade.php` (+12/-7), `views/livewire/project/shared/environment-variable/all.blade.php` (+1/-0), `views/livewire/project/shared/resource-operations.blade.php` (+2/-2), `views/livewire/settings-dropdown.blade.php` (+7/-5), `views/livewire/subscription/index.blade.php` (+7/-3), `views/livewire/subscription/show.blade.php` (+10/-4)
 - `tests`: `Feature/ConvertingGitUrlsTest.php` (+10/-0), `Unit/PrivateKeyStorageTest.php` (+3/-1)
 
-Total: 76 arquivos.
+Total: 77 arquivos.
 <!-- upstream-files:end -->
 

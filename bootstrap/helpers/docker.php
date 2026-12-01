@@ -804,7 +804,8 @@ function isDatabaseImageWithContext(string $imageName, array $serviceConfig): bo
 
     if (is_array($ports)) {
         foreach ($ports as $port) {
-            $portStr = is_string($port) ? $port : (string) $port;
+            // Long syntax too ({target: 5432, published: "5432"}), as docker compose config writes it.
+            $portStr = is_array($port) ? data_get($port, 'published', '').':'.data_get($port, 'target', '') : (string) $port;
             foreach ($databasePorts as $dbPort) {
                 if (str($portStr)->contains($dbPort)) {
                     $hasStandardDbPort = true;
