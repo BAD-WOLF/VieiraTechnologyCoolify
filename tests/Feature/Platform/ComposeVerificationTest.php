@@ -410,3 +410,44 @@ it('says in words what a port answered', function (array $result, string $words)
     [['protocol' => 'closed', 'detail' => ''], 'refuses connections'],
     [['protocol' => 'unknown', 'detail' => ''], 'did not answer'],
 ]);
+
+it('tells how many times each container restarted, and which container it is', function () {
+    expect(ComposeStart::restartsCommand(['app-1', 'db-1']))->toBe("docker inspect -f '{{.Id}}\t{{.Name}}\t{{.RestartCount}}' 'app-1' 'db-1' 2>/dev/null")
+        ->and(ComposeStart::parseRestarts("abc\t/app-1\t3\ndef\t/db-1\t0\nnot a line\n"))->toBe([
+            'app-1' => ['id' => 'abc', 'restarts' => 3], 'db-1' => ['id' => 'def', 'restarts' => 0],
+        ]);
+});
+
+it('finds the containers that restarted while the deployment checked them, even running now', function () {
+    $containers = [
+        ['service' => 'app', 'name' => 'app-1', 'state' => 'running'],
+        ['service' => 'worker', 'name' => 'worker-1', 'state' => 'running'],
+        ['service' => 'cron', 'name' => 'cron-1', 'state' => 'exited'],
+        ['service' => 'web', 'name' => 'web-1', 'state' => 'running'],
+        ['service' => 'new', 'name' => 'new-1', 'state' => 'running'],
+        ['service' => 'db', 'name' => 'db-1', 'state' => 'running'],
+    ];
+    $before = [
+        'app-1' => ['id' => 'a', 'restarts' => 0], 'worker-1' => ['id' => 'w', 'restarts' => 0], 'cron-1' => ['id' => 'c', 'restarts' => 0],
+        'web-1' => ['id' => 'old', 'restarts' => 5], 'db-1' => ['id' => 'd', 'restarts' => 7],
+    ];
+    $after = [
+        // A loop: running again at every look.
+        'app-1' => ['id' => 'a', 'restarts' => 4],
+        // Once, and it runs: a dependency that was late.
+        'worker-1' => ['id' => 'w', 'restarts' => 1],
+        // Once, and it is down.
+        'cron-1' => ['id' => 'c', 'restarts' => 1],
+        // Created again by the deployment: its restarts are all from now.
+        'web-1' => ['id' => 'new', 'restarts' => 2],
+        'new-1' => ['id' => 'n', 'restarts' => 0],
+        // Restarts from before the deployment are not its doing.
+        'db-1' => ['id' => 'd', 'restarts' => 7],
+    ];
+
+    expect(ComposeStart::restarted($containers, $before, $after))->toBe([
+        ['service' => 'app', 'name' => 'app-1', 'reason' => 'restarts in a loop (it restarted 4 times while the deployment checked it)'],
+        ['service' => 'cron', 'name' => 'cron-1', 'reason' => 'restarts in a loop (it restarted 1 time while the deployment checked it)'],
+        ['service' => 'web', 'name' => 'web-1', 'reason' => 'restarts in a loop (it restarted 2 times while the deployment checked it)'],
+    ])->and(ComposeStart::restarted($containers, $before, []))->toBe([]);
+});

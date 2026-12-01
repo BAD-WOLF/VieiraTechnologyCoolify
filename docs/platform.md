@@ -446,7 +446,10 @@ plataforma usam root.
 
 - O deploy espera os containers e falha se um sai com erro, reinicia em loop ou não passa no
   healthcheck, com as últimas linhas do log dele (um que sai com 0 fez o seu trabalho). Assim se separa
-  falha de build, de início e de aplicação que roda mas não funciona.
+  falha de build, de início e de aplicação que roda mas não funciona. Os containers são vistos de novo
+  no fim, depois dos testes das portas: um que falha alguns segundos depois de subir (um entrypoint
+  que para num `cache:clear` sem uma variável obrigatória, por exemplo) aparece "rodando" a cada
+  olhada, mas o número de vezes que reiniciou nesse meio tempo entrega o loop.
 - Cada porta que o proxy roteia é testada pelo que responde, nunca pelo nome do serviço: HTTP, HTTPS,
   FastCGI, TCP (um servidor que fala primeiro ou responde outra coisa), silenciosa ou fechada. Como um
   container roda antes de o servidor dele ouvir, uma porta fechada ou silenciosa é testada de novo por

@@ -352,3 +352,32 @@ it('sends the domain of a preview to the port that speaks HTTP, in the preview o
         ->and(startedCompose($job)['services']['mailer-pr-7']['labels'])->toContain('traefik.http.services.http-0-app-mailer-pr-7.loadbalancer.server.port=8025')
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Fixed automatically: service mailer-pr-7: a domain without a port') && str_ends_with($line, 'In this preview; the application keeps its settings.')))->toBeTrue();
 });
+
+it('fails the deployment of a container that restarts while it is checked, with what its log says', function () {
+    $world = previewJobWorld(0);
+    $job = $world['job'];
+    $compose = ['services' => ['app' => ['image' => 'app'], 'database' => ['image' => 'postgres']]];
+    (fn () => [$this->docker_compose_base64 = base64_encode(Yaml::dump($compose, 10)), $this->probe_interval = 0])->call($job);
+    $inspections = 0;
+    Process::fake(function (PendingProcess $process) use (&$inspections) {
+        $command = (string) $process->command;
+        if (str_contains($command, 'docker ps -a --filter')) {
+            // Running at every look: the entrypoint fails a few seconds after each start.
+            return Process::result(output: "app\tapp-1\trunning\tUp 3 seconds\ndatabase\tdatabase-1\trunning\tUp 40 seconds (healthy)\n");
+        }
+        if (str_contains($command, 'RestartCount')) {
+            return Process::result(output: $inspections++ === 0 ? "a1\t/app-1\t0\nd1\t/database-1\t0\n" : "a1\t/app-1\t4\nd1\t/database-1\t0\n");
+        }
+        if (str_contains($command, 'docker logs --tail 30')) {
+            return Process::result(output: '[critical] Error thrown while running command "cache:clear". Message: "Environment variable not found: "FRONTEND_UI_DOMAIN"."');
+        }
+
+        return Process::result();
+    });
+
+    // Before, it ended "Success", and the app only "did not listen" on its port.
+    expect(fn () => previewJobCall($job, 'verify_compose_services'))->toThrow(RuntimeException::class, 'app restarts in a loop (it restarted 4 times while the deployment checked it)')
+        ->and(previewJobLog($job))->toContain('Service app (app-1) restarts in a loop (it restarted 4 times while the deployment checked it). Its last lines of log:')
+        ->and(previewJobLog($job))->toContain('[critical] Error thrown while running command "cache:clear". Message: "Environment variable not found: "FRONTEND_UI_DOMAIN"."')
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_contains($line, 'Service database')))->toBeFalse();
+});

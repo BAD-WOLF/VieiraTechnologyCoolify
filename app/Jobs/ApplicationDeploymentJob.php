@@ -1927,21 +1927,33 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             return;
         }
         $deadline = time() + 90;
+        $list = fn () => array_values(array_filter(
+            ComposeStart::parse((string) instant_remote_process([ComposeStart::containersCommand($this->application->uuid)], $this->server, false)),
+            fn (array $container) => in_array($container['service'], $services, true),
+        ));
+        $restarts = fn (array $containers) => $containers === [] ? [] : ComposeStart::parseRestarts(
+            (string) instant_remote_process([ComposeStart::restartsCommand(array_column($containers, 'name'))], $this->server, false)
+        );
         do {
-            $containers = array_values(array_filter(
-                ComposeStart::parse((string) instant_remote_process([ComposeStart::containersCommand($this->application->uuid)], $this->server, false)),
-                fn (array $container) => in_array($container['service'], $services, true),
-            ));
+            $containers = $list();
             $pending = ComposeStart::pending($containers);
             if ($pending && time() < $deadline) {
                 sleep(3);
             }
         } while ($pending && time() < $deadline);
+        $started = $restarts($containers);
 
         $this->check_compose_routes($compose, $containers);
         $this->check_composer_dependencies($containers);
 
+        // What they are after the checks: a container that fails at start has restarted meanwhile.
+        $containers = $list();
         $problems = ComposeStart::problems($containers);
+        foreach (ComposeStart::restarted($containers, $started, $restarts($containers)) as $problem) {
+            if (! in_array($problem['name'], array_column($problems, 'name'), true)) {
+                $problems[] = $problem;
+            }
+        }
         foreach ($problems as $problem) {
             $this->application_deployment_queue->addLogEntry("Service {$problem['service']} ({$problem['name']}) {$problem['reason']}. Its last lines of log:", 'stderr');
             $log = instant_remote_process(['docker logs --tail 30 '.escapeshellarg($problem['name']).' 2>&1'], $this->server, false);
