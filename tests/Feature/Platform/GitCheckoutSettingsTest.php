@@ -302,3 +302,27 @@ it('trusts host keys pasted before the first connection, but never for a pinned 
     expect($application->fresh()->git_known_hosts)->toBe("{$line}\n")
         ->and(GitCheckout::pinnedHostsIn('[github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAfuCHKVTjquxvt6CM6tdG4SLp1Btn/nOeHHE5UOzRdf'))->toBe(['[github.com]:443']);
 });
+
+it('reads several files of a container in one command, and says which are not there', function () {
+    $dir = sys_get_temp_dir().'/read-files-'.bin2hex(random_bytes(4));
+    mkdir("$dir/sub", 0777, true);
+    file_put_contents("$dir/compose.yaml", "services:\n  app: {}\n");
+    file_put_contents("$dir/sub/.env", "A=\"line one\nline two\"\n");
+    file_put_contents("$dir/it's.env", 'X=1');
+    $command = GitCheckout::readFilesCommand('c', ["$dir/compose.yaml", "$dir/sub/.env", "$dir/missing", "$dir/sub", "$dir/it's.env"]);
+    // The command inside the container, run here.
+    $inner = (new Symfony\Component\Process\Process(['bash', '-c', 'eval "set -- ${1#docker exec }"; printf "%s" "$4"', '_', $command]))->mustRun()->getOutput();
+
+    $files = GitCheckout::parseFiles((new Symfony\Component\Process\Process(['bash', '-c', $inner]))->mustRun()->getOutput());
+    array_map('unlink', ["$dir/compose.yaml", "$dir/sub/.env", "$dir/it's.env"]);
+    rmdir("$dir/sub");
+    rmdir($dir);
+
+    expect($files)->toBe([
+        "$dir/compose.yaml" => "services:\n  app: {}\n",
+        "$dir/sub/.env" => "A=\"line one\nline two\"\n",
+        "$dir/missing" => null,
+        "$dir/sub" => null,
+        "$dir/it's.env" => 'X=1',
+    ]);
+});

@@ -216,6 +216,39 @@ final class GitCheckout
         return self::exec($container, 'set -o pipefail; base64 < '.escapeshellarg($path).' | tr -d "\n"');
     }
 
+    /**
+     * Command that prints each of the files $paths of $container on a line: its path, a tab and
+     * its content in base64 (nothing after the tab when it is not a file).
+     *
+     * @param  list<string>  $paths
+     */
+    public static function readFilesCommand(string $container, array $paths): string
+    {
+        $script = 'for file in "$@"; do printf "%s\t" "$file"; if [ -f "$file" ]; then base64 < "$file" | tr -d "\n"; fi; printf "\n"; done';
+
+        return self::exec($container, 'bash -c '.escapeshellarg($script).' read-files '.implode(' ', array_map('escapeshellarg', $paths)));
+    }
+
+    /**
+     * The files printed by readFilesCommand(), by path (null when it is not a file).
+     *
+     * @return array<string, ?string>
+     */
+    public static function parseFiles(string $output): array
+    {
+        $files = [];
+        foreach (preg_split('/\R/', $output) as $line) {
+            if (! str_contains($line, "\t")) {
+                continue;
+            }
+            [$path, $encoded] = explode("\t", $line, 2);
+            $content = $encoded === '' ? false : base64_decode($encoded, true);
+            $files[$path] = $content === false ? null : $content;
+        }
+
+        return $files;
+    }
+
     /** The commit printed by the --resolve command, if any. */
     public static function resolvedCommit(string $output): ?string
     {
@@ -272,15 +305,22 @@ final class GitCheckout
             $checkout = function (array $paths, array $submodules) use ($server, $container, $repository): array {
                 $this->install($server, $container, $this->settings(['sparse' => array_map(fn (string $path) => "/{$path}", $paths), 'submodules' => $submodules]));
                 try {
-                    instant_remote_process([self::checkoutCommand($container, $repository)], $server);
+                    // The listing in the same trip to the server.
+                    $output = instant_remote_process([self::checkoutCommand($container, $repository).' && '.self::exec($container, ComposeFiles::listCommand($repository))], $server);
                 } finally {
                     $this->rememberFrom($server, $container);
                 }
 
-                return ComposeFiles::parseListing((string) instant_remote_process([self::exec($container, ComposeFiles::listCommand($repository))], $server, false));
+                return ComposeFiles::parseListing((string) $output);
             };
-            // The listing comes without the contents of the files: what to fetch is known after it.
-            $sparse = [$compose, '.gitmodules'];
+            // The listing comes without the contents of the files: the files chosen and the usual
+            // .env files of the root come in the first checkout; another one only for what the
+            // listing shows beyond them.
+            $sparse = array_values(array_unique([
+                $compose, '.gitmodules',
+                ...array_map(fn (string $file) => ComposeFiles::fromRoot($baseDirectory, $file), $extra),
+                ...array_map(fn (string $name) => ltrim("{$root}/{$name}", '/'), RepositoryEnvironment::USUAL_FILES),
+            ]));
             $modules = [];
             $tree = $checkout($sparse, $modules);
             // The application lives in a submodule (a project of its own): that one, level by level.
@@ -298,13 +338,11 @@ final class GitCheckout
                 $sparse = [...$sparse, ...$missing];
                 $checkout($sparse, $modules);
             }
-            $read = function (string $path) use ($server, $container, $repository): ?string {
-                $content = instant_remote_process([self::readCommand($container, "{$repository}/{$path}")], $server, false);
-
-                return $content === null || $content === '' ? null : (base64_decode($content, true) ?: null);
-            };
+            // Every file in one trip to the server.
+            $wanted = array_values(array_unique([...($merged === [] ? [$compose] : []), ...$envFiles]));
+            $read = $wanted === [] ? [] : self::parseFiles((string) instant_remote_process([self::readFilesCommand($container, array_map(fn (string $path) => "{$repository}/{$path}", $wanted))], $server, false));
             if ($merged === []) {
-                $content = $read($compose);
+                $content = $read["{$repository}/{$compose}"] ?? null;
             } else {
                 $files = array_map(fn (string $path) => "{$repository}/{$path}", [$compose, ...$merged]);
                 try {
@@ -315,7 +353,7 @@ final class GitCheckout
             }
             $env = [];
             foreach ($envFiles as $path) {
-                $env[basename($path)] = (string) $read($path);
+                $env[basename($path)] = (string) ($read["{$repository}/{$path}"] ?? '');
             }
 
             return ['content' => $content, 'paths' => $tree['paths'], 'submodules' => $tree['submodules'], 'merged' => $merged, 'env' => $env, 'populated' => $tree['populated']];
@@ -472,7 +510,8 @@ final class GitCheckout
         return $path;
     }
 
-    private static function exec(string $container, string $command): string
+    /** $command run by bash in $container, quoted for the shell of the server (any quotes in it). */
+    public static function exec(string $container, string $command): string
     {
         return 'docker exec '.escapeshellarg($container).' bash -c '.escapeshellarg($command);
     }

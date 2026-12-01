@@ -2355,7 +2355,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     {
         $base = (string) $this->application->base_directory;
         $compose = ComposeFiles::fromRoot($base, (string) $this->docker_compose_location);
-        $tree = ComposeFiles::parseListing((string) instant_remote_process([executeInDocker($this->deployment_uuid, ComposeFiles::listCommand($this->basedir))], $this->server, false));
+        $tree = ComposeFiles::parseListing((string) instant_remote_process([GitCheckout::exec($this->deployment_uuid, ComposeFiles::listCommand($this->basedir))], $this->server, false));
         $this->checkout_paths = $tree['paths'];
         $discovered = ComposeFiles::discover($tree['paths'], $compose, $tree['submodules']);
         $merged = ComposeFiles::chosen(ComposeFiles::selection($this->application), $discovered['next'], $base);
@@ -2368,7 +2368,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             $content = $read($compose);
         } else {
             $files = array_map(fn (string $path) => "{$this->basedir}/{$path}", [$compose, ...$merged]);
-            $content = (string) instant_remote_process([executeInDocker($this->deployment_uuid, ComposeFiles::mergeCommand($this->workdir, $files))], $this->server);
+            $content = (string) instant_remote_process([GitCheckout::exec($this->deployment_uuid, ComposeFiles::mergeCommand($this->workdir, $files))], $this->server);
             $this->application_deployment_queue->addLogEntry('Merged '.implode(', ', $merged)." over {$compose} with Docker Compose, in this order (the later wins), as chosen in the configuration.");
         }
         if ($content === null || trim($content) === '') {

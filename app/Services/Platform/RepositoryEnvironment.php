@@ -24,6 +24,14 @@ final class RepositoryEnvironment
     /** Variables that name the environment, as applications pick their .env.<environment>. */
     public const NAME_VARIABLES = ['APP_ENV', 'NODE_ENV', 'RAILS_ENV', 'RACK_ENV'];
 
+    /** The .env files applications usually have, read with the compose file without a second checkout. */
+    public const USUAL_FILES = [
+        '.env', '.env.local',
+        '.env.dev', '.env.dev.local', '.env.development', '.env.development.local',
+        '.env.prod', '.env.prod.local', '.env.production', '.env.production.local',
+        '.env.test', '.env.test.local', '.env.staging', '.env.staging.local',
+    ];
+
     /** Names whose values the configuration does not show. */
     private const SENSITIVE = '/(PASS|SECRET|TOKEN|PRIVATE|CREDENTIAL|SALT|(^|_)KEYS?(_|$))/i';
 

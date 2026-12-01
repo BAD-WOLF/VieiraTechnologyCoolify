@@ -9,6 +9,7 @@
 
 use App\Models\InstanceSettings;
 use App\Services\Platform\ComposeFiles;
+use App\Services\Platform\GitCheckout;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Process\PendingProcess;
 use Illuminate\Support\Facades\Process;
@@ -105,6 +106,12 @@ it('merges the chosen files with Docker Compose, gives ${VAR} the value of the .
     $application = $world['application']->fresh();
     $repository = ComposeFiles::of($application);
     $log = implode("\n", previewJobLog($world['job']));
+
+    // Quoted for the shell of the server as the commands tested through docker exec (ComposeFilesTest).
+    [$uuid, $basedir, $workdir] = [previewJobState($world['job'], 'deployment_uuid'), previewJobState($world['job'], 'basedir'), previewJobState($world['job'], 'workdir')];
+    expect(implode("\n", $GLOBALS['nodeCommands']))
+        ->toContain(GitCheckout::exec($uuid, ComposeFiles::listCommand($basedir)))
+        ->toContain(GitCheckout::exec($uuid, ComposeFiles::mergeCommand($workdir, ["{$basedir}/compose.yaml", "{$basedir}/compose.override.yaml"])));
 
     expect(mergeCommands())->toHaveCount(1)
         ->and(mergeCommands()[0])->toMatch('#compose\.yaml.+-f .+compose\.override\.yaml.+config --no-interpolate --no-path-resolution --no-normalize#')

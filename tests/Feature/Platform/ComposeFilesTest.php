@@ -8,6 +8,7 @@
  */
 
 use App\Services\Platform\ComposeFiles;
+use App\Services\Platform\GitCheckout;
 use App\Services\Platform\RepositoryEnvironment;
 use Symfony\Component\Process\Process;
 use Symfony\Component\Yaml\Yaml;
@@ -125,6 +126,38 @@ it('lists a real checkout with its submodules, checked out or not', function () 
         ->and($tree['paths'])->not->toContain('docs')
         ->and($found['next'])->toBe(['compose.override.yaml'])
         ->and($found['projects'])->toBe([['root' => 'assets/front', 'compose' => 'assets/front/compose.yaml', 'files' => ['assets/front/compose.yaml'], 'submodule' => 'assets/front']]);
+});
+
+it('lists a checkout and merges compose files through docker exec, whatever the paths hold', function () {
+    gitRequire('git');
+    $area = gitArea();
+    gitRepo($area, 'owner/front.git', ['compose.yaml' => "services:\n  front:\n    image: front\n"]);
+    gitRepo($area, 'owner/app.git', [
+        'compose.yaml' => "services:\n  app:\n    image: app\n    environment:\n      APP_ENV: prod\n",
+        'compose.override.yaml' => "services:\n  app:\n    environment:\n      APP_ENV: dev\n",
+    ]);
+    gitSubmodule($area, 'owner/app.git', 'assets/front', 'owner/front.git', '../front.git');
+    $clone = "{$area['dir']}/it's a clone";
+    gitRun($area, $area['dir'], ['git', 'clone', '--quiet', "{$area['root']}/owner/app.git", $clone]);
+    gitRun($area, $clone, ['git', 'submodule', 'update', '--init', '--quiet']);
+    // "docker exec <container> ..." runs here, as the server runs it in the container.
+    $bin = "{$area['dir']}/bin";
+    mkdir($bin);
+    file_put_contents("$bin/docker", "#!/bin/sh\nif [ \"\$1\" = exec ]; then shift 2; exec \"\$@\"; fi\nif [ \"\$1\" = compose ] && [ -n \"\$COMPOSE_BIN\" ]; then shift; exec \"\$COMPOSE_BIN\" \"\$@\"; fi\nexit 99\n");
+    chmod("$bin/docker", 0755);
+    $compose = collect(['/usr/libexec/docker/cli-plugins/docker-compose', '/usr/local/lib/docker/cli-plugins/docker-compose', '/usr/lib/docker/cli-plugins/docker-compose'])->first(fn (string $binary) => is_executable($binary));
+    $env = ['HOME' => $area['home'], 'GIT_CONFIG_NOSYSTEM' => '1', 'PATH' => "$bin:".getenv('PATH'), 'COMPOSE_BIN' => (string) $compose, 'DOCKER_HOST' => 'unix:///nonexistent.sock'];
+
+    $tree = ComposeFiles::parseListing(Process::fromShellCommandline(GitCheckout::exec('helper', ComposeFiles::listCommand($clone)), null, $env)->mustRun()->getOutput());
+
+    expect($tree['populated'])->toBe(['assets/front'])
+        ->and($tree['paths'])->toContain('assets/front/compose.yaml', 'compose.override.yaml')
+        ->and(ComposeFiles::discover($tree['paths'], 'compose.yaml', $tree['submodules'])['projects'][0]['submodule'])->toBe('assets/front');
+    if (! $compose) {
+        $this->markTestSkipped('Docker Compose is not installed here: the listing went through docker exec, the merge did not.');
+    }
+    $merged = Process::fromShellCommandline(GitCheckout::exec('helper', ComposeFiles::mergeCommand($clone, ["$clone/compose.yaml", "$clone/compose.override.yaml"])), null, $env)->mustRun()->getOutput();
+    expect(RepositoryEnvironment::serviceEnvironment(Yaml::parse($merged)['services']['app']))->toBe(['APP_ENV' => 'dev']);
 });
 
 it('merges the chosen files with Docker Compose itself, keeping variables and relative paths for the deployment', function () {

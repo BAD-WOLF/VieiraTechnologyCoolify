@@ -89,8 +89,8 @@ function composeNode(string $merged): void
         if (str_contains($command, 'config --no-interpolate')) {
             return Process::result(output: $merged);
         }
-        if (str_contains($command, 'base64 <')) {
-            return Process::result(output: base64_encode(str_contains($command, '/.env') ? "APP_URL=https://shop.example.com\n" : "services:\n  app:\n    image: app\n"));
+        if (str_contains($command, 'read-files')) {
+            return Process::result(output: "/artifacts/compose/compose.yaml\t".base64_encode("services:\n  app:\n    image: app\n")."\n/artifacts/compose/.env\t".base64_encode("APP_URL=https://shop.example.com\n")."\n");
         }
 
         return Process::result();
@@ -136,7 +136,11 @@ it('merges the ticked files in the order of Docker Compose and reads the compose
     $application = $world['application']->fresh();
     $merges = array_values(array_filter($GLOBALS['nodeCommands'], fn (string $command) => str_contains($command, 'config --no-interpolate')));
 
+    $checkouts = array_filter($GLOBALS['nodeCommands'], fn (string $command) => str_contains($command, 'git-checkout.sh'));
+
     expect(ComposeFiles::selection($application))->toBe(['/compose.override.yaml', '/compose.prod.yaml'])
+        ->and($checkouts)->toHaveCount(1)
+        ->and(array_values($checkouts)[0])->toContain('ls-files --stage --recurse-submodules')
         ->and($merges)->toHaveCount(1)
         ->and($merges[0])->toMatch('#compose\.override\.yaml.+compose\.prod\.yaml#')
         ->and($application->docker_compose_raw)->toBe(trim($merged))
