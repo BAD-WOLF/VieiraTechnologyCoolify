@@ -137,7 +137,7 @@ final class ServiceProtocols
                             $hosts[] = $host;
                         }
                     }
-                } elseif (preg_match('/^caddy_\d+\.reverse_proxy$/', $key) && preg_match('/\{\{upstreams (\d+)\}\}/', $value, $match)) {
+                } elseif (self::isCaddyUpstream($key) && preg_match('/\{\{upstreams (\d+)\}\}/', $value, $match)) {
                     $port ??= (int) $match[1];
                 }
             }
@@ -219,8 +219,8 @@ final class ServiceProtocols
                     $map["traefik.http.middlewares.{$middleware}.headers.customrequestheaders.Host"] = $host;
                     $chain = "traefik.http.routers.{$match[1]}.middlewares";
                     $map[$chain] = implode(',', [...array_filter(explode(',', (string) ($map[$chain] ?? ''))), $middleware]);
-                } elseif (preg_match('/^(caddy_\d+)\.reverse_proxy$/', $key, $match)) {
-                    $map["{$match[1]}.reverse_proxy.header_up"] = "Host {$host}";
+                } elseif (self::isCaddyUpstream($key)) {
+                    $map["{$key}.header_up"] = "Host {$host}";
                 }
             }
             $compose['services'][$service]['labels'] = array_is_list($labels)
@@ -229,6 +229,93 @@ final class ServiceProtocols
         }
 
         return $compose;
+    }
+
+    /**
+     * The compose with the proxy of $services sending to a port of their container: their domain
+     * had none, and the lowest port the container exposes, where a proxy goes then, does not speak
+     * HTTP.
+     *
+     * @param  array<string, int>  $ports  by service
+     */
+    public static function withPorts(array $compose, array $ports): array
+    {
+        foreach ($ports as $service => $port) {
+            if (! isset($compose['services'][$service])) {
+                continue;
+            }
+            $labels = (array) ($compose['services'][$service]['labels'] ?? []);
+            $map = [];
+            foreach (LabelPolicy::toPairs($labels) as [$key, $value]) {
+                $map[$key] = $value;
+            }
+            foreach (array_keys($map) as $key) {
+                if (preg_match('/^traefik\.http\.routers\.([^.]+)\.rule$/', $key, $match)) {
+                    $name = (string) ($map["traefik.http.routers.{$match[1]}.service"] ?? $match[1]);
+                    $map["traefik.http.routers.{$match[1]}.service"] = $name;
+                    $map["traefik.http.services.{$name}.loadbalancer.server.port"] = (string) $port;
+                } elseif (self::isCaddyUpstream($key)) {
+                    $map[$key] = "{{upstreams {$port}}}";
+                }
+            }
+            $compose['services'][$service]['labels'] = array_is_list($labels)
+                ? array_map(fn (string $key, string $value) => "{$key}={$value}", array_keys($map), array_values($map))
+                : $map;
+        }
+
+        return $compose;
+    }
+
+    /** The domains of a service (URLs separated by commas) with $port where they have none. */
+    public static function withPort(string $domains, int $port): string
+    {
+        return collect(explode(',', $domains))
+            ->map(fn (string $domain) => trim($domain))
+            ->filter()
+            ->map(fn (string $domain) => preg_replace('#^(https?://[^/:?\#]+)(?=$|[/?\#])#i', '${1}:'.$port, $domain) ?? $domain)
+            ->implode(',');
+    }
+
+    /**
+     * The port a domain without one should go to: the lowest port of the container that speaks
+     * HTTP. A proxy sends such a domain to the lowest port the container exposes; when that one
+     * does not speak HTTP (the SMTP port of a mail server, next to its web interface), the domain
+     * gets this port. The other ports are other protocols of the service, reached directly.
+     *
+     * @param  array<int, array{protocol: string}>  $results  by port, every port the container exposes
+     */
+    public static function httpPort(array $results): ?int
+    {
+        ksort($results);
+        foreach ($results as $port => $result) {
+            if (($result['protocol'] ?? null) === 'http') {
+                return (int) $port;
+            }
+        }
+
+        return null;
+    }
+
+    /** What a port answered, in words: "speaks FastCGI", "refuses connections"... */
+    public static function describe(array $result): string
+    {
+        $detail = filled($result['detail'] ?? null) ? " (it answered \"{$result['detail']}\")" : '';
+
+        return match ($result['protocol'] ?? null) {
+            'http' => 'speaks HTTP',
+            'https' => 'speaks HTTPS (TLS)',
+            'fastcgi' => 'speaks FastCGI',
+            'tcp' => "speaks another protocol{$detail}",
+            'silent' => 'accepts connections and says nothing',
+            'closed' => 'refuses connections',
+            default => 'did not answer',
+        };
+    }
+
+    /** A label of Caddy with the upstream of a domain: caddy_0.handle_path.0_reverse_proxy, as Coolify writes it. */
+    private static function isCaddyUpstream(string $key): bool
+    {
+        return (bool) preg_match('/^caddy_\d+(\.handle(_path)?\.\d+_reverse_proxy|\.reverse_proxy)$/', $key);
     }
 
     /**

@@ -91,6 +91,50 @@ function startedCompose(\App\Jobs\ApplicationDeploymentJob $job): array
     return Yaml::parse((string) base64_decode((string) previewJobState($job, 'docker_compose_base64')));
 }
 
+/**
+ * A node where each port of a service answers its own protocol, and the container exposes
+ * $exposed (as docker inspect lists them).
+ *
+ * @param  array<int, string>  $byPort  what the probe prints, by port
+ */
+function probingPorts(array $byPort, string $exposed): void
+{
+    $GLOBALS['probedCommands'] = [];
+    Process::fake(function (PendingProcess $process) use ($byPort, $exposed) {
+        $command = (string) $process->command;
+        $GLOBALS['probedCommands'][] = $command;
+        if (str_contains($command, 'ExposedPorts')) {
+            return Process::result(output: $exposed);
+        }
+        if (str_contains($command, 'probe-service.sh')) {
+            foreach ($byPort as $port => $answer) {
+                if (str_contains($command, "'\\''{$port}'\\''")) {
+                    return Process::result(output: $answer);
+                }
+            }
+        }
+
+        return Process::result();
+    });
+}
+
+/** A stack whose mail server the proxy routes with a domain without a port (mail.example.com). */
+function mailCompose(string $service = 'mailer'): array
+{
+    return ['services' => [$service => ['image' => 'axllent/mailpit', 'labels' => [
+        'traefik.enable=true',
+        "traefik.http.routers.http-0-app-{$service}.rule=Host(`mail.example.com`) && PathPrefix(`/`)",
+        "traefik.http.routers.http-0-app-{$service}.entryPoints=http",
+    ]]]];
+}
+
+/** SMTP on 1025, POP3 on 1110 and the web interface on 8025, as Mailpit. */
+const MAIL_PORTS = [
+    1025 => 'protocol tcp 220 mailpit ESMTP Service ready..',
+    1110 => 'protocol tcp +OK Mailpit POP3 server..',
+    8025 => "protocol http\nstatus mail.example.com 200\nstatus localhost 200\nstatus mailer 200",
+];
+
 function ranUp(): bool
 {
     return collect($GLOBALS['probedCommands'] ?? [])->contains(fn (string $command) => str_contains($command, 'docker compose --project-name app up -d'));
@@ -234,4 +278,77 @@ it('fixes the Host of a service of a preview in the preview only', function () {
         ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['nginx' => ['domain' => 'http://web.example.com']])
         ->and($world['application']->fresh()->compose_analysis)->toBeNull()
         ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Fixed automatically: service nginx-pr-7 answers 404 for web.example.com but 200 for localhost') && str_ends_with($line, '(in this preview; the application keeps its settings).')))->toBeTrue();
+});
+
+it('sends a domain without a port to the port that speaks HTTP when the lowest one does not, in the same deployment', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['mailer' => ['domain' => 'http://mail.example.com']])])->saveQuietly();
+    probingPorts(MAIL_PORTS, '1025/tcp 1110/tcp 8025/tcp ');
+
+    previewJobCall($job, 'check_compose_routes', mailCompose(), [['service' => 'mailer', 'name' => 'mailer-1', 'state' => 'running']]);
+    $log = previewJobLog($job);
+
+    // Before, its domain was removed: a proxy goes to the lowest port, the SMTP one.
+    expect(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['mailer' => ['domain' => 'http://mail.example.com:8025']])
+        ->and(startedCompose($job)['services']['mailer']['labels'])->toContain('traefik.http.routers.http-0-app-mailer.service=http-0-app-mailer')
+        ->and(startedCompose($job)['services']['mailer']['labels'])->toContain('traefik.http.services.http-0-app-mailer.loadbalancer.server.port=8025')
+        ->and(ranUp())->toBeTrue()
+        ->and(ServiceProtocols::of($world['application']->fresh())['mailer'])->toMatchArray(['protocol' => 'http', 'port' => 8025])
+        ->and($log)->toContain('Fixed automatically: service mailer: a domain without a port goes to the lowest port the container exposes, 1025, which speaks another protocol (it answered "220 mailpit ESMTP Service ready.."), and port 8025 speaks HTTP: its domain goes there now (mail.example.com:8025, a port of the container: the address does not change). Change the port in its domain, in Domains, to send it elsewhere.')
+        ->and($log)->toContain('Started mailer again with its domain on the port that speaks HTTP.')
+        ->and(collect($log)->contains(fn (string $line) => str_contains($line, 'does not speak HTTP') || str_contains($line, 'removed the domains')))->toBeFalse();
+});
+
+it('routes the web interface of a service the user routes again, instead of its SMTP port', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['mailer' => ['domain' => 'http://mail.example.com']])])->saveQuietly();
+    ServiceProtocols::remember($world['application'], ['mailer' => ['protocol' => 'tcp', 'port' => 1025, 'detail' => '220 mailpit ESMTP Service ready..']], 'abc');
+    ServiceProtocols::routeAgain($world['application'], 'mailer');
+    (fn () => $this->application->refresh())->call($job);
+    probingPorts(MAIL_PORTS, '1025/tcp 1110/tcp 8025/tcp ');
+
+    previewJobCall($job, 'check_compose_routes', mailCompose(), [['service' => 'mailer', 'name' => 'mailer-1', 'state' => 'running']]);
+
+    expect(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['mailer' => ['domain' => 'http://mail.example.com:8025']])
+        // What it found replaces the SMTP port: the configuration shows its domain again, without a warning.
+        ->and(ServiceProtocols::notHttp($world['application']->fresh(), 'mailer'))->toBeNull()
+        ->and(ServiceProtocols::of($world['application']->fresh())['mailer'])->toMatchArray(['protocol' => 'http', 'port' => 8025]);
+});
+
+it('leaves a domain where the lowest port speaks HTTP, or that has a port of its own', function () {
+    $world = previewJobWorld(0);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['mailer' => ['domain' => 'http://mail.example.com']])])->saveQuietly();
+    probingPorts([80 => "protocol http\nstatus mail.example.com 200\nstatus localhost 200\nstatus mailer 200", 1025 => MAIL_PORTS[1025]], '80/tcp 1025/tcp ');
+
+    previewJobCall($job, 'check_compose_routes', mailCompose(), [['service' => 'mailer', 'name' => 'mailer-1', 'state' => 'running']]);
+
+    expect(ranUp())->toBeFalse()
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['mailer' => ['domain' => 'http://mail.example.com']]);
+
+    // A port in the domain is the user's choice: only that one is probed.
+    $compose = mailCompose();
+    $compose['services']['mailer']['labels'][] = 'traefik.http.services.http-0-app-mailer.loadbalancer.server.port=8025';
+    probingPorts(MAIL_PORTS, '1025/tcp 1110/tcp 8025/tcp ');
+    previewJobCall($job, 'check_compose_routes', $compose, [['service' => 'mailer', 'name' => 'mailer-1', 'state' => 'running']]);
+
+    expect(ranUp())->toBeFalse()
+        ->and(collect($GLOBALS['probedCommands'])->filter(fn (string $command) => str_contains($command, 'probe-service.sh'))->count())->toBe(1);
+});
+
+it('sends the domain of a preview to the port that speaks HTTP, in the preview only', function () {
+    $world = previewJobWorld(7);
+    $job = startedJob($world);
+    $world['application']->forceFill(['docker_compose_domains' => json_encode(['mailer' => ['domain' => 'http://mail.example.com']])])->saveQuietly();
+    $world['preview']->forceFill(['docker_compose_domains' => json_encode(['mailer' => ['domain' => 'http://7.mail.example.com']])])->saveQuietly();
+    probingPorts(MAIL_PORTS, '1025/tcp 1110/tcp 8025/tcp ');
+
+    previewJobCall($job, 'check_compose_routes', mailCompose('mailer-pr-7'), [['service' => 'mailer-pr-7', 'name' => 'mailer-pr-7-1', 'state' => 'running']]);
+
+    expect(json_decode((string) $world['preview']->fresh()->docker_compose_domains, true))->toBe(['mailer' => ['domain' => 'http://7.mail.example.com:8025']])
+        ->and(json_decode((string) $world['application']->fresh()->docker_compose_domains, true))->toBe(['mailer' => ['domain' => 'http://mail.example.com']])
+        ->and(startedCompose($job)['services']['mailer-pr-7']['labels'])->toContain('traefik.http.services.http-0-app-mailer-pr-7.loadbalancer.server.port=8025')
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Fixed automatically: service mailer-pr-7: a domain without a port') && str_ends_with($line, 'In this preview; the application keeps its settings.')))->toBeTrue();
 });

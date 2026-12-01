@@ -1955,11 +1955,12 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     }
 
     /**
-     * Probes each port the proxy routes. A service that does not speak HTTP (found twice: not a
-     * moment of its start) loses its domain and its route, unless the user routes it again; an
-     * HTTP server that serves none of the names of its domains, but another one, gets that name
-     * as its Host, unless the user cleared the one a deployment set. Both are fixed in this
-     * deployment, and said so.
+     * Probes each port the proxy routes. A domain without a port, which a proxy sends to the
+     * lowest port the container exposes, goes to the one that speaks HTTP when that one does not.
+     * A service that does not speak HTTP (found twice: not a moment of its start) loses its domain
+     * and its route, unless the user routes it again; an HTTP server that serves none of the
+     * names of its domains, but another one, gets that name as its Host, unless the user cleared
+     * the one a deployment set. All are fixed in this deployment, and said so.
      *
      * @param  list<array{service: string, name: string, state: string}>  $containers
      */
@@ -1978,6 +1979,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         $found = [];
         $notHttp = [];
         $hostFixes = [];
+        $portFixes = [];
         // The containers start together: what has not answered yet gets the same time to start.
         $deadline = time() + $this->probe_wait;
         foreach ($routes as $service => $route) {
@@ -2003,6 +2005,18 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                 }
             } while ($starting);
             $routedByUser = ServiceProtocols::routedByUser($this->application, $field);
+            $httpPort = $route['port'] === null ? ServiceProtocols::httpPort($results) : null;
+            if ($httpPort !== null) {
+                $lowest = min(array_keys($results));
+                if ($httpPort !== $lowest) {
+                    $portFixes[$service] = $httpPort;
+                    $this->application_deployment_queue->addLogEntry(__('Fixed automatically').": service {$service}: a domain without a port goes to the lowest port the container exposes, {$lowest}, which ".ServiceProtocols::describe($results[$lowest])
+                        .", and port {$httpPort} speaks HTTP: its domain goes there now (".implode(', ', array_map(fn (string $host) => "{$host}:{$httpPort}", $route['hosts'])).', a port of the container: the address does not change). '
+                        .($this->pull_request_id === 0 ? 'Change the port in its domain, in Domains, to send it elsewhere.' : 'In this preview; the application keeps its settings.'));
+                }
+                // Only that port is the route; the others are other protocols of the service.
+                $results = [$httpPort => $results[$httpPort]];
+            }
             foreach (ServiceProtocols::conclusive($results) as $port => $result) {
                 if (in_array($result['protocol'], ServiceProtocols::NOT_HTTP, true)) {
                     sleep($this->probe_interval);
@@ -2031,8 +2045,8 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             }
         }
         $this->remember_compose_services($found);
-        if ($unroutable && ($notHttp !== [] || $hostFixes !== [])) {
-            $this->route_compose_services_again(array_values(array_unique($notHttp)), $hostFixes, $compose);
+        if ($unroutable && ($notHttp !== [] || $hostFixes !== [] || $portFixes !== [])) {
+            $this->route_compose_services_again(array_values(array_unique($notHttp)), $hostFixes, $compose, $portFixes);
         }
     }
 
@@ -2085,16 +2099,19 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
     /**
      * Starts again the services whose route changes: without the route of the proxy and their
      * domains (of the application, or of the preview being deployed) those in $unrouted, which
-     * could only answer 502; with the Host their HTTP server serves those in $hosts.
+     * could only answer 502; with the Host their HTTP server serves those in $hosts; with their
+     * domain on the port that speaks HTTP those in $ports.
      *
      * @param  list<string>  $unrouted
      * @param  array<string, string>  $hosts  by service
+     * @param  array<string, int>  $ports  by service
      */
-    private function route_compose_services_again(array $unrouted, array $hosts, array $compose): void
+    private function route_compose_services_again(array $unrouted, array $hosts, array $compose, array $ports = []): void
     {
         $this->remove_compose_domains($unrouted);
         $this->keep_compose_upstream_hosts($hosts);
-        $compose = ServiceProtocols::withUpstreamHosts(ServiceProtocols::withoutProxyLabels($compose, $unrouted), $hosts, $this->host_middleware_suffix());
+        $this->keep_compose_ports($ports);
+        $compose = ServiceProtocols::withPorts(ServiceProtocols::withUpstreamHosts(ServiceProtocols::withoutProxyLabels($compose, $unrouted), $hosts, $this->host_middleware_suffix()), $ports);
         $this->docker_compose_base64 = base64_encode(Yaml::dump($compose, 10));
         [$command, $inHelper] = $this->compose_up;
         $this->execute_remote_command([
@@ -2112,8 +2129,11 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         if ($hosts !== []) {
             $this->application_deployment_queue->addLogEntry('Started '.implode(', ', array_keys($hosts)).' again with the Host its HTTP server serves.');
         }
+        if ($ports !== []) {
+            $this->application_deployment_queue->addLogEntry('Started '.implode(', ', array_keys($ports)).' again with its domain on the port that speaks HTTP.');
+        }
         // Their new containers have new addresses: what depends on them may still use the old ones.
-        $services = array_values(array_unique([...$unrouted, ...array_keys($hosts)]));
+        $services = array_values(array_unique([...$unrouted, ...array_keys($hosts), ...array_keys($ports)]));
         $dependents = ServiceProtocols::dependents($compose, $services);
         if ($dependents !== [] && str_ends_with($command, ' up -d')) {
             $restart = substr($command, 0, -strlen(' up -d')).' restart '.implode(' ', array_map('escapeshellarg', $dependents));
@@ -2142,6 +2162,30 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
         $this->application->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
         ServiceProtocols::rememberFix($this->application, 'upstream_host_set', $set);
+    }
+
+    /**
+     * The port found for a domain goes into it (of the application, or of the preview being
+     * deployed), where the user sees and changes it: http://mail.example.com:8025.
+     *
+     * @param  array<string, int>  $ports  by service
+     */
+    private function keep_compose_ports(array $ports): void
+    {
+        $owner = $this->pull_request_id === 0 ? $this->application : $this->preview;
+        if (! $owner || $ports === []) {
+            return;
+        }
+        $domains = json_decode((string) $owner->docker_compose_domains, true) ?: [];
+        foreach ($ports as $service => $port) {
+            $field = $this->original_service_name($service);
+            foreach (array_unique([str($field)->replace('-', '_')->replace('.', '_')->value(), $field]) as $key) {
+                if (filled(data_get($domains, "{$key}.domain"))) {
+                    $domains[$key]['domain'] = ServiceProtocols::withPort((string) $domains[$key]['domain'], $port);
+                }
+            }
+        }
+        $owner->forceFill(['docker_compose_domains' => json_encode($domains)])->saveQuietly();
     }
 
     /** Names the middleware of the Host per deployment target: a preview may send another Host. */

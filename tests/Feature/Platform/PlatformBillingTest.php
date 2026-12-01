@@ -240,7 +240,9 @@ it('prices egress and storage overage from rollups', function () {
     $tenant = billingTenant('basic');
     config(['platform.plans.basic.quotas.egress_gb' => 50, 'platform.plans.basic.quotas.storage_gb' => 10]);
     $from = now()->subMonth()->startOfDay();
-    $to = now()->startOfDay();
+    // The 730 hours of storage below, whatever the length of the last calendar month (30 days
+    // hold only 720 of them).
+    $to = $from->copy()->addHours(730);
     AggregatedUsageHourly::insert([
         ['team_id' => $tenant->team_id, 'metric' => 'egress_bytes', 'period_start' => $from->copy()->addDay(), 'period_end' => $from->copy()->addDay()->addHour(), 'value' => 60.2e9, 'samples' => 1],
         ['team_id' => $tenant->team_id, 'metric' => 'cpu_seconds', 'period_start' => $from->copy()->addDay(), 'period_end' => $from->copy()->addDay()->addHour(), 'value' => 7200, 'samples' => 1],

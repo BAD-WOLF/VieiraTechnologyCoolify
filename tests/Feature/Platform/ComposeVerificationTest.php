@@ -346,3 +346,67 @@ it('checks the PHP of a container with a real shell and PHP', function () {
         ->and($found['extensions'])->toContain('core')
         ->and($found['installed'])->toBeTrue();
 });
+
+it('finds the port a domain without one should go to: the lowest that speaks HTTP', function (array $results, ?int $port) {
+    expect(ServiceProtocols::httpPort($results))->toBe($port);
+})->with([
+    'SMTP below the web interface' => [[8025 => ['protocol' => 'http'], 1025 => ['protocol' => 'tcp'], 1110 => ['protocol' => 'tcp']], 8025],
+    'a closed port below' => [[80 => ['protocol' => 'closed'], 3000 => ['protocol' => 'http'], 4000 => ['protocol' => 'http']], 3000],
+    'TLS below' => [[443 => ['protocol' => 'https'], 8080 => ['protocol' => 'http']], 8080],
+    'the lowest speaks HTTP' => [[1025 => ['protocol' => 'tcp'], 80 => ['protocol' => 'http']], 80],
+    'one HTTP port' => [[3000 => ['protocol' => 'http']], 3000],
+    'none speaks HTTP' => [[1025 => ['protocol' => 'tcp'], 1110 => ['protocol' => 'tcp']], null],
+    'one port' => [[9000 => ['protocol' => 'fastcgi']], null],
+]);
+
+it('puts a port in the domains of a service that have none', function (string $domains, string $expected) {
+    expect(ServiceProtocols::withPort($domains, 8025))->toBe($expected);
+})->with([
+    ['http://mail.example.com', 'http://mail.example.com:8025'],
+    ['https://mail.example.com/inbox?x=1', 'https://mail.example.com:8025/inbox?x=1'],
+    ['http://a.example.com, http://b.example.com:9000', 'http://a.example.com:8025,http://b.example.com:9000'],
+    ['', ''],
+]);
+
+it('sends the proxy to a port of the container, with Traefik and with Caddy', function () {
+    $compose = ['services' => [
+        'mailer' => ['labels' => [
+            'traefik.http.routers.http-0-app-mailer.rule=Host(`mail.example.com`)',
+            'traefik.http.routers.https-0-app-mailer.rule=Host(`mail.example.com`)',
+            'traefik.http.routers.https-0-app-mailer.service=shared',
+        ]],
+        'web' => ['labels' => [
+            'caddy_0' => 'http://web.example.com',
+            'caddy_0.handle_path.0_reverse_proxy' => '{{upstreams}}',
+            'caddy_0.handle_path' => '/*',
+        ]],
+        'other' => ['labels' => ['traefik.http.routers.x.rule=Host(`x.example.com`)']],
+    ]];
+
+    $routed = ServiceProtocols::withPorts($compose, ['mailer' => 8025, 'web' => 3000, 'missing' => 1]);
+
+    expect($routed['services']['mailer']['labels'])->toBe([
+        'traefik.http.routers.http-0-app-mailer.rule=Host(`mail.example.com`)',
+        'traefik.http.routers.https-0-app-mailer.rule=Host(`mail.example.com`)',
+        'traefik.http.routers.https-0-app-mailer.service=shared',
+        'traefik.http.routers.http-0-app-mailer.service=http-0-app-mailer',
+        'traefik.http.services.http-0-app-mailer.loadbalancer.server.port=8025',
+        'traefik.http.services.shared.loadbalancer.server.port=8025',
+    ])->and($routed['services']['web']['labels']['caddy_0.handle_path.0_reverse_proxy'])->toBe('{{upstreams 3000}}')
+        ->and($routed['services']['other'])->toBe($compose['services']['other'])
+        // As Coolify writes Caddy labels: the port and the Host are read and sent where they belong.
+        ->and(ServiceProtocols::routes($routed)['web'])->toBe(['hosts' => ['web.example.com'], 'port' => 3000])
+        ->and(ServiceProtocols::withUpstreamHosts($compose, ['web' => 'localhost'], 'abc')['services']['web']['labels'])->toHaveKey('caddy_0.handle_path.0_reverse_proxy.header_up', 'Host localhost');
+});
+
+it('says in words what a port answered', function (array $result, string $words) {
+    expect(ServiceProtocols::describe($result))->toBe($words);
+})->with([
+    [['protocol' => 'tcp', 'detail' => '220 ready..'], 'speaks another protocol (it answered "220 ready..")'],
+    [['protocol' => 'tcp', 'detail' => ''], 'speaks another protocol'],
+    [['protocol' => 'fastcgi', 'detail' => ''], 'speaks FastCGI'],
+    [['protocol' => 'https', 'detail' => ''], 'speaks HTTPS (TLS)'],
+    [['protocol' => 'silent', 'detail' => ''], 'accepts connections and says nothing'],
+    [['protocol' => 'closed', 'detail' => ''], 'refuses connections'],
+    [['protocol' => 'unknown', 'detail' => ''], 'did not answer'],
+]);

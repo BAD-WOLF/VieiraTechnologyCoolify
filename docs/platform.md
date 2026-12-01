@@ -455,6 +455,12 @@ plataforma usam root.
   resposta e reconhece uma resposta HTTP que chega depois disso. O teste roda na imagem auxiliar
   (Alpine) e só usa o que o BusyBox também tem: antes, o `tr` do BusyBox, sem `[:print:]`, fazia a
   resposta `HTTP/1.1 200 OK` do phpMyAdmin parecer binária, e o domínio dele era tirado.
+- Um domínio sem porta vai para a menor porta que o container expõe (é o que o proxy faz). Quando
+  essa porta não fala HTTP e outra fala (o Mailpit: SMTP na 1025, a tela web na 8025), o deploy põe
+  essa porta no domínio (`http://mail.exemplo.com:8025`: a porta é do container, o endereço público
+  não muda), sobe o serviço de novo com a rota nova e diz isso no log; a porta fica no campo do
+  domínio, onde você a troca. As outras portas são outros protocolos do serviço, que os outros
+  serviços usam direto, e não contam para a rota.
 - Um serviço que não fala HTTP (php-fpm, um banco), achado assim em dois testes seguidos, perde o
   domínio e a rota (um domínio ali só daria 502), sobe de novo sem eles, e os serviços que dependem
   dele (`depends_on`) são reiniciados para achar o container novo. O log diz "Corrigido
