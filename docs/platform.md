@@ -296,6 +296,33 @@ Com a chave Pix e o certificado configurados, cada fatura vira uma cobrança Pix
 - **Localhost.** A Efí só chama um endereço público com HTTPS, então em `http://localhost`, em `*.local`/`*.test`, em IP privado ou sem HTTPS os avisos de pagamento não são registrados (o teste diz o motivo) e o Pix funciona do mesmo jeito: a fatura aberta é conferida na Efí a cada 20 segundos enquanto o cliente olha a página de pagamento e a cada 15 minutos pelo ciclo de cobrança. Para testar ponta a ponta use o ambiente **Homologação** com as credenciais e o certificado de homologação e **Simular pagamento**.
 - **Dados do pagador.** Nome, CPF/CNPJ (validado), e-mail e, só para boleto, telefone. Ficam criptografados no banco de dados, assim como o Client Secret, o certificado e a chave da Efí, que nunca voltam para o navegador.
 
+**Nenhum pagamento se perde e nenhuma cobrança duplica.** Antes de pedir uma cobrança à Efí, o painel anota a tentativa na fatura: o txid do Pix ou a hora em que pediu o boleto. Se a resposta se perde no caminho (tempo esgotado, conexão caída, erro da própria Efí), o painel não pede de novo, porque a Efí pode ter criado a cobrança: ele procura na Efí, o Pix pelo txid e o boleto pelo número da fatura, que vai em cada boleto como `custom_id`, e usa o que achar. O pedido só é repetido sozinho quando a conexão nem chegou a sair (endereço não encontrado ou conexão recusada). Se a Efí recusa o pedido (erro 4xx), nada foi criado e não há o que procurar. Sem resposta e sem nada achado, o erro fica na fatura e o ciclo seguinte começa por essa mesma busca; no Pix, enquanto a Efí não souber dizer se a tentativa anterior existe, nenhuma cobrança nova é criada. Quando acha mais de uma, fica a paga ou, se nenhuma foi paga, a mais nova, e as outras são canceladas na Efí. Um aviso de uma cobrança que não é a atual da fatura (de uma tentativa sem resposta, de antes de emitir de novo ou um boleto desconhecido, achado pelo `custom_id`) é conferido na Efí: paga, ela dá baixa na fatura e a cobrança atual é cancelada; paga com a fatura já paga, aparece em Cobrança como "Paga duas vezes (cobrança X): devolva um dos pagamentos pela Efí"; não paga, é cancelada, ou vira a cobrança da fatura que não tinha nenhuma. **Emitir de novo** e **Cancelar** cuidam antes das tentativas sem resposta: uma já paga dá baixa na fatura (nenhuma cobrança nova sai e a fatura não é cancelada); as outras são canceladas na Efí, para não serem pagas depois.
+
+```mermaid
+flowchart TD
+    subgraph Emissao["Emissão de uma fatura"]
+        A[Fatura sem cobrança] --> S["Procura na Efí as tentativas anotadas antes<br/>(Pix pelo txid, boleto pelo custom_id)"]
+        S -->|não havia ou não achou| B["Anota a tentativa na fatura<br/>(Pix: txid; boleto: hora do pedido)"]
+        S -->|Efí não soube dizer, no Pix| E
+        B --> C[Pede a cobrança à Efí]
+        C -->|respondeu| D[Cobrança da fatura]
+        C -->|"recusou (4xx): nada foi criado"| E[Erro guardado na fatura]
+        C -->|"resposta perdida: tempo esgotado,<br/>conexão caída ou erro 5xx"| F[Procura essa tentativa na Efí]
+        F -->|não achou| E
+        F -->|achou| G
+        S -->|achou| G["Aproveitada: a paga ou a mais nova<br/>(as outras são canceladas na Efí)"]
+        G --> D
+        E -->|ciclo seguinte| A
+    end
+    subgraph Aviso["Aviso de uma cobrança que não é a atual"]
+        W[Aviso da Efí] --> Q["Acha a fatura pela tentativa anotada, pelas cobranças<br/>de antes ou, no boleto, pelo custom_id"]
+        Q --> K{Na Efí, a cobrança foi paga?}
+        K -->|sim, fatura em aberto| L[Cancela a atual, usa esta e dá baixa]
+        K -->|sim, fatura já paga| M["Paga duas vezes: o operador<br/>devolve um dos pagamentos pela Efí"]
+        K -->|não| N["Cancela esta, que é duplicada<br/>(ou usa esta, se a fatura não tem cobrança)"]
+    end
+```
+
 A integração usa um cliente próprio (`app/Services/Platform/Efi/`) com o cliente HTTP do Laravel, sem o SDK da Efí nem dependência nova no `composer.json`, o que também evita conflitos no `composer.lock` ao puxar o Coolify oficial. A API Pix usa OAuth2 com o certificado (mTLS); a API Cobranças, só o Client ID e o Client Secret. Instalações que usavam o Banco Inter passam para a Efí na migração `2025_10_20_000011`: as faturas em aberto perdem a cobrança antiga e são emitidas de novo pela Efí no ciclo seguinte, e as credenciais antigas são apagadas.
 
 ### Pagamento manual (sem banco)

@@ -80,12 +80,14 @@ function efiCertificate(string $password = ''): array
  * @param  array<string, mixed>  $charge  changes to the boleto returned by GET /v1/charge/{id}
  * @param  array<string, mixed>  $dueCharge  changes to the Pix charge returned by /v2/cobv/{txid}
  * @param  array<int, array<string, mixed>>  $notification  changes behind a notification token
+ * @param  array<int, array<string, mixed>>  $boletos  boletos returned by the listing GET /v1/charges
  */
-function efiFake(array $charge = [], array $dueCharge = [], array $notification = []): void
+function efiFake(array $charge = [], array $dueCharge = [], array $notification = [], array $boletos = []): void
 {
     $GLOBALS['efiCharge'] = $charge;
     $GLOBALS['efiDueCharge'] = $dueCharge;
     $GLOBALS['efiNotification'] = $notification;
+    $GLOBALS['efiBoletos'] = $boletos;
     if ($GLOBALS['efiFaked'] ?? false) {
         return;
     }
@@ -101,6 +103,7 @@ function efiFake(array $charge = [], array $dueCharge = [], array $notification 
         EFI_CHARGES.'/v1/authorize' => Http::response(['access_token' => 'charges-token', 'token_type' => 'Bearer', 'expires_in' => 600]),
         EFI_CHARGES.'/v1/charge/one-step' => Http::response(['code' => 200, 'data' => [...$billet, 'billet_link' => 'https://cobrancas-h.api.efipay.com.br/v1/print/1002', 'charge_id' => 1002, 'status' => 'waiting', 'total' => 14990, 'payment' => 'banking_billet']]),
         EFI_CHARGES.'/v1/notification/*' => fn () => Http::response(['code' => 200, 'data' => $GLOBALS['efiNotification']]),
+        EFI_CHARGES.'/v1/charges*' => fn () => Http::response(['code' => 200, 'data' => $GLOBALS['efiBoletos']]),
         EFI_CHARGES.'/v1/charge/*/cancel' => Http::response(['code' => 200]),
         EFI_CHARGES.'/v1/charge/*/settle' => Http::response(['code' => 200]),
         EFI_CHARGES.'/v1/charge/*' => fn () => Http::response(['code' => 200, 'data' => array_replace_recursive([

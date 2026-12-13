@@ -14,7 +14,9 @@ use App\Services\Platform\Efi\EfiConnectionCheck;
 use App\Services\Platform\Efi\EfiSettings;
 use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -32,6 +34,11 @@ use Illuminate\Support\Str;
  *   accounts renew without invoices.
  * - Payment confirmation comes from the Efí notifications (re-checked through the API, never
  *   trusted as is) and from a periodic reconciliation of the open invoices.
+ * - No charge is created twice and no payment is lost: each attempt is written down before Efí is
+ *   called (metadata pending_refs, the txid of the Pix charge; boleto_pending_since, when the first
+ *   boleto was asked for). When the answer is lost, the charge is looked for at Efí and used; a
+ *   notice of a charge that is not the current one of its invoice settles it, cancels the
+ *   duplicate or records a double payment (syncReference).
  */
 class PlatformBilling
 {
@@ -278,6 +285,10 @@ class PlatformBilling
         if (self::isManual()) {
             return self::issueManually($invoice);
         }
+        // A charge an earlier attempt created, whose answer was lost, is used instead of a new one.
+        if ($recovered = self::recoverPendingCharge($invoice)) {
+            return $recovered;
+        }
         $tenant = PlatformTenant::forTeam($invoice->team_id);
         if (BillingProfile::methodOf($tenant) === BillingProfile::PIX) {
             return self::issuePix($invoice, $tenant);
@@ -319,33 +330,26 @@ class PlatformBilling
             ],
         ];
 
+        // Written down before Efí is called: a boleto whose answer is lost is found by the custom_id
+        // of the invoice, created from this time on (kept from the first attempt not yet answered).
         $metadata = (array) $invoice->metadata;
+        $markedNow = blank($metadata['boleto_pending_since'] ?? null);
+        if ($markedNow) {
+            $invoice->forceFill(['metadata' => [...$metadata, 'boleto_pending_since' => now()->toIso8601String()]])->save();
+        }
         try {
             $data = self::client()->createBoleto($payload);
         } catch (\Throwable $e) {
-            $metadata['issue_attempts'] = (int) ($metadata['issue_attempts'] ?? 0) + 1;
-            $metadata['issue_error'] = Str::limit($e->getMessage(), 500);
-            $invoice->forceFill(['metadata' => $metadata])->save();
-            audit_log('platform.invoice.issue_failed', $invoice, ['error' => $metadata['issue_error']], $invoice->team_id, 'system');
+            $found = EfiClient::outcomeUnknown($e) ? self::pendingBoletos($invoice) : [];
+            if ($found !== []) {
+                return self::adoptRecovered($invoice, $found);
+            }
+            // A refusal (4xx) created nothing: there is no boleto to look for.
+            self::recordIssueFailure($invoice, $e, $markedNow && EfiClient::refused($e) ? ['boleto_pending_since'] : []);
             throw $e;
         }
-        $chargeId = (string) $data['charge_id'];
-        $metadata['references'] = array_values(array_unique([...(array) ($metadata['references'] ?? []), $chargeId]));
-        $metadata['rail'] = self::RAIL_BOLETO;
-        unset($metadata['issue_error'], $metadata['issue_attempts']);
-        $invoice->forceFill([
-            'provider' => self::PROVIDER,
-            'provider_reference' => $chargeId,
-            'provider_status' => (string) ($data['status'] ?? 'waiting'),
-            'status' => PlatformInvoice::STATUS_OPEN,
-            'payment_details' => self::boletoDetails($data),
-            'metadata' => $metadata,
-            'synced_at' => now(),
-        ])->save();
-        audit_log('platform.invoice.issued', $invoice, ['reference' => $chargeId, 'rail' => self::RAIL_BOLETO], $invoice->team_id, 'system');
-        self::notifyIssued($invoice);
 
-        return $invoice;
+        return self::adopt($invoice, self::RAIL_BOLETO, (string) $data['charge_id'], $data, recovered: false);
     }
 
     /**
@@ -394,32 +398,29 @@ class PlatformBilling
             'solicitacaoPagador' => Str::limit(config('platform.name').' - '.self::describe($invoice).' - '.$invoice->number, 140, ''),
         ];
 
+        // Written down before Efí is called: a charge whose answer is lost is found by its txid.
         $metadata = (array) $invoice->metadata;
+        $invoice->forceFill(['metadata' => [...$metadata, 'pending_refs' => array_values(array_unique([...(array) ($metadata['pending_refs'] ?? []), $txid]))]])->save();
         try {
             $charge = self::client()->createDueCharge($txid, $payload);
         } catch (\Throwable $e) {
-            $metadata['issue_attempts'] = (int) ($metadata['issue_attempts'] ?? 0) + 1;
-            $metadata['issue_error'] = Str::limit($e->getMessage(), 500);
-            $invoice->forceFill(['metadata' => $metadata])->save();
-            audit_log('platform.invoice.issue_failed', $invoice, ['error' => $metadata['issue_error']], $invoice->team_id, 'system');
+            $found = null;
+            if (EfiClient::outcomeUnknown($e)) {
+                try {
+                    $found = self::pendingPixCharge($txid);
+                } catch (\Throwable $lookup) {
+                    report($lookup);
+                }
+            }
+            if ($found) {
+                return self::adoptRecovered($invoice, [$found]);
+            }
+            // A refusal (4xx) created nothing: its txid is not looked for again.
+            self::recordIssueFailure($invoice, $e, refusedTxid: EfiClient::refused($e) ? $txid : null);
             throw $e;
         }
-        $metadata['references'] = array_values(array_unique([...(array) ($metadata['references'] ?? []), $txid]));
-        $metadata['rail'] = self::RAIL_PIX;
-        unset($metadata['issue_error'], $metadata['issue_attempts']);
-        $invoice->forceFill([
-            'provider' => self::PROVIDER,
-            'provider_reference' => $txid,
-            'provider_status' => (string) ($charge['status'] ?? 'ATIVA'),
-            'status' => PlatformInvoice::STATUS_OPEN,
-            'payment_details' => ['txid' => $txid, 'pix_copia_e_cola' => (string) $charge['pixCopiaECola']],
-            'metadata' => $metadata,
-            'synced_at' => now(),
-        ])->save();
-        audit_log('platform.invoice.issued', $invoice, ['reference' => $txid, 'rail' => self::RAIL_PIX], $invoice->team_id, 'system');
-        self::notifyIssued($invoice);
 
-        return $invoice;
+        return self::adopt($invoice, self::RAIL_PIX, $txid, $charge, recovered: false);
     }
 
     /**
@@ -430,6 +431,259 @@ class PlatformBilling
         $prefix = (string) preg_replace('/[^A-Za-z0-9]/', '', (string) $invoice->number);
 
         return substr($prefix.Str::random(32), 0, 32);
+    }
+
+    /**
+     * @param  array<int, string>  $forget  metadata keys of an attempt that created nothing
+     * @param  string|null  $refusedTxid  txid of a Pix charge Efí refused: it is not looked for again
+     */
+    private static function recordIssueFailure(PlatformInvoice $invoice, \Throwable $e, array $forget = [], ?string $refusedTxid = null): void
+    {
+        $metadata = Arr::except((array) $invoice->metadata, $forget);
+        if (! is_null($refusedTxid)) {
+            $metadata = self::withPendingRefs($metadata, array_diff((array) ($metadata['pending_refs'] ?? []), [$refusedTxid]));
+        }
+        $metadata['issue_attempts'] = (int) ($metadata['issue_attempts'] ?? 0) + 1;
+        $metadata['issue_error'] = Str::limit($e->getMessage(), 500);
+        $invoice->forceFill(['metadata' => $metadata])->save();
+        audit_log('platform.invoice.issue_failed', $invoice, ['error' => $metadata['issue_error']], $invoice->team_id, 'system');
+    }
+
+    /**
+     * @param  array<string, mixed>  $metadata
+     * @param  array<int|string, mixed>  $refs
+     * @return array<string, mixed>
+     */
+    private static function withPendingRefs(array $metadata, array $refs): array
+    {
+        $refs = array_values(array_unique(array_map('strval', $refs)));
+        if ($refs === []) {
+            unset($metadata['pending_refs']);
+
+            return $metadata;
+        }
+
+        return [...$metadata, 'pending_refs' => $refs];
+    }
+
+    /**
+     * Makes a charge at Efí the charge of the invoice: the one just created, or one found after its
+     * answer was lost ($recovered). A recovered charge already paid settles the invoice at once.
+     *
+     * @param  array<string, mixed>  $data  answer of Efí for the charge
+     * @param  array<int, string>  $findable  other charges of the invoice a notice may still name
+     */
+    private static function adopt(PlatformInvoice $invoice, string $rail, string $reference, array $data, bool $recovered, array $findable = [], ?int $amountPaidCents = null): PlatformInvoice
+    {
+        $metadata = (array) $invoice->metadata;
+        $metadata['references'] = array_values(array_unique(array_map('strval', [...(array) ($metadata['references'] ?? []), ...$findable, $reference])));
+        $metadata['rail'] = $rail;
+        unset($metadata['issue_error'], $metadata['issue_attempts'], $metadata['pending_refs'], $metadata['boleto_pending_since']);
+        $pix = $rail === self::RAIL_PIX;
+        $invoice->forceFill([
+            'provider' => self::PROVIDER,
+            'provider_reference' => $reference,
+            'provider_status' => (string) ($data['status'] ?? ($pix ? 'ATIVA' : 'waiting')),
+            'status' => PlatformInvoice::STATUS_OPEN,
+            'payment_details' => $pix
+                ? array_filter(['txid' => $reference, 'pix_copia_e_cola' => (string) ($data['pixCopiaECola'] ?? '')], fn (string $value) => $value !== '')
+                : self::boletoDetails($data),
+            'metadata' => $metadata,
+            'synced_at' => now(),
+        ])->save();
+        audit_log($recovered ? 'platform.invoice.recovered' : 'platform.invoice.issued', $invoice, ['reference' => $reference, 'rail' => $rail], $invoice->team_id, 'system');
+
+        if ($recovered && self::isPaidStatus((string) $invoice->provider_status)) {
+            return self::sync($invoice, $amountPaidCents);
+        }
+        if (! $recovered || self::hasPaymentData($invoice)) {
+            self::notifyIssued($invoice);
+        } else {
+            // A boleto that could not be read: its barcode and Pix code come with the next reading,
+            // which tells the customer.
+            PlatformSyncInvoiceJob::dispatch($invoice->id);
+        }
+
+        return $invoice;
+    }
+
+    /**
+     * At the start of an issue: charges that earlier attempts may have created without an answer.
+     * Nothing found: null, and a new charge is created. When Efí could not say whether a Pix charge
+     * of an earlier attempt exists, nothing is created, so it is not charged twice.
+     */
+    private static function recoverPendingCharge(PlatformInvoice $invoice): ?PlatformInvoice
+    {
+        [$found, $unchecked, $error] = self::pendingCharges($invoice);
+        if ($found !== []) {
+            return self::adoptRecovered($invoice, $found, $unchecked);
+        }
+        if ($error) {
+            self::recordIssueFailure($invoice, $error);
+            throw $error;
+        }
+
+        return null;
+    }
+
+    /**
+     * The charges of the attempts written down in the invoice (pending_refs, boleto_pending_since)
+     * that Efí has and that can still be paid or were paid; the txids Efí could not tell about; and
+     * the last error of those.
+     *
+     * @return array{0: array<int, array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}>, 1: array<int, string>, 2: ?\Throwable}
+     */
+    private static function pendingCharges(PlatformInvoice $invoice): array
+    {
+        $found = [];
+        $unchecked = [];
+        $error = null;
+        foreach ((array) data_get($invoice->metadata, 'pending_refs', []) as $txid) {
+            try {
+                if ($charge = self::pendingPixCharge((string) $txid)) {
+                    $found[] = $charge;
+                }
+            } catch (\Throwable $e) {
+                $unchecked[] = (string) $txid;
+                $error = $e;
+            }
+        }
+
+        return [[...$found, ...self::pendingBoletos($invoice)], $unchecked, $error];
+    }
+
+    /**
+     * The Pix charge of an attempt, when Efí has it and it can still be paid or was paid. A refusal
+     * (4xx, no such charge) is null; when Efí does not answer, the error is thrown.
+     *
+     * @return array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}|null
+     */
+    private static function pendingPixCharge(string $txid): ?array
+    {
+        try {
+            $charge = self::client()->dueCharge($txid);
+        } catch (\Throwable $e) {
+            if (EfiClient::refused($e)) {
+                return null;
+            }
+            throw $e;
+        }
+        $status = (string) ($charge['status'] ?? '');
+        if (in_array($status, self::VOID_STATUSES, true) || (! self::isPaidStatus($status) && blank($charge['pixCopiaECola'] ?? null))) {
+            return null;
+        }
+
+        return ['rail' => self::RAIL_PIX, 'reference' => $txid, 'status' => $status, 'data' => $charge, 'created_at' => data_get($charge, 'calendario.criacao')];
+    }
+
+    /**
+     * Boletos of the invoice (custom_id = its number) created since the first attempt not yet
+     * answered, that the invoice never had and that can still be paid or were paid. The listing of
+     * Efí is in beta: when it fails, none is found.
+     *
+     * @return array<int, array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}>
+     */
+    private static function pendingBoletos(PlatformInvoice $invoice): array
+    {
+        $since = self::parseDate(data_get($invoice->metadata, 'boleto_pending_since'));
+        if (is_null($since) || blank($invoice->number)) {
+            return [];
+        }
+        $known = array_map('strval', (array) data_get($invoice->metadata, 'references', []));
+        $found = [];
+        foreach (self::client()->boletos((string) $invoice->number, $since) as $boleto) {
+            $status = (string) ($boleto['status'] ?? '');
+            if (in_array((string) $boleto['charge_id'], $known, true) || in_array($status, self::VOID_STATUSES, true)) {
+                continue;
+            }
+            $found[] = ['rail' => self::RAIL_BOLETO, 'reference' => (string) $boleto['charge_id'], 'status' => $status, 'data' => $boleto, 'created_at' => $boleto['created_at'] ?? null];
+        }
+        usort($found, fn (array $a, array $b) => (int) $a['reference'] <=> (int) $b['reference']);
+
+        return $found;
+    }
+
+    /**
+     * Of the charges found for attempts whose answer was lost, the one paid (or else the newest)
+     * becomes the charge of the invoice and the other unpaid ones are cancelled at Efí. Another one
+     * paid too is a double payment.
+     *
+     * @param  non-empty-array<int, array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}>  $found
+     * @param  array<int, string>  $unchecked  txids Efí could not tell about: a notice of one still finds the invoice
+     */
+    private static function adoptRecovered(PlatformInvoice $invoice, array $found, array $unchecked = []): PlatformInvoice
+    {
+        $chosen = self::chooseCharge($found);
+        $others = array_values(array_filter($found, fn (array $charge) => $charge['reference'] !== $chosen['reference']));
+        foreach ($others as $charge) {
+            if (! self::isPaidStatus($charge['status'])) {
+                self::cancelChargeAtBank($charge['rail'], $charge['reference']);
+            }
+        }
+        $data = $chosen['data'];
+        if ($chosen['rail'] === self::RAIL_BOLETO) {
+            // The listing has only part of the boleto: the barcode and the Pix code come with it.
+            try {
+                $data = [...$data, ...self::client()->charge($chosen['reference'])];
+            } catch (\Throwable $e) {
+                report($e);
+            }
+        }
+        $invoice = self::adopt($invoice, $chosen['rail'], $chosen['reference'], $data, recovered: true, findable: [...$unchecked, ...array_column($others, 'reference')]);
+        foreach ($others as $charge) {
+            if (self::isPaidStatus($charge['status'])) {
+                $invoice = self::syncReference($invoice->fresh(), $charge['reference']);
+            }
+        }
+
+        return $invoice->fresh();
+    }
+
+    /**
+     * The paid charge, or else the newest one.
+     *
+     * @param  non-empty-array<int, array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}>  $charges
+     * @return array{rail: string, reference: string, status: string, data: array<string, mixed>, created_at: mixed}
+     */
+    private static function chooseCharge(array $charges): array
+    {
+        foreach ($charges as $charge) {
+            if (self::isPaidStatus($charge['status'])) {
+                return $charge;
+            }
+        }
+        $newest = $charges[array_key_first($charges)];
+        foreach ($charges as $charge) {
+            // Later in the list is newer: the txids in the order of the attempts, the boletos by id.
+            if ((self::parseDate($charge['created_at'])?->getTimestamp() ?? 0) >= (self::parseDate($newest['created_at'])?->getTimestamp() ?? 0)) {
+                $newest = $charge;
+            }
+        }
+
+        return $newest;
+    }
+
+    private static function isPaidStatus(string $status): bool
+    {
+        return in_array($status, self::PAID_STATUSES, true);
+    }
+
+    /**
+     * A txid of a Pix charge has letters (ours start with the invoice number); the id of a boleto
+     * has only digits.
+     */
+    private static function railOf(string $reference): string
+    {
+        return ctype_digit($reference) ? self::RAIL_BOLETO : self::RAIL_PIX;
+    }
+
+    private static function cancelChargeAtBank(string $rail, string $reference): void
+    {
+        try {
+            $rail === self::RAIL_PIX ? self::client()->cancelDueCharge($reference) : self::client()->cancelCharge($reference);
+        } catch (\Throwable $e) {
+            report($e);
+        }
     }
 
     public static function isPix(PlatformInvoice $invoice): bool
@@ -450,13 +704,7 @@ class PlatformBilling
         if (blank($invoice->provider_reference) || in_array($invoice->provider_status, self::VOID_STATUSES, true)) {
             return;
         }
-        try {
-            self::isPix($invoice)
-                ? self::client()->cancelDueCharge($invoice->provider_reference)
-                : self::client()->cancelCharge($invoice->provider_reference);
-        } catch (\Throwable $e) {
-            report($e);
-        }
+        self::cancelChargeAtBank(self::isPix($invoice) ? self::RAIL_PIX : self::RAIL_BOLETO, (string) $invoice->provider_reference);
     }
 
     /**
@@ -552,6 +800,80 @@ class PlatformBilling
         }
 
         return $invoice->fresh();
+    }
+
+    /**
+     * Efí named a charge of the invoice that is not its current one: one of an attempt whose
+     * answer was lost, a duplicate, or the one it had before a new charge. Read back from Efí:
+     * - paid, invoice not paid: the current charge is cancelled, this one becomes the charge of
+     *   the invoice and settles it;
+     * - paid, invoice already paid: paid twice, the operator refunds one of the payments;
+     * - not paid, and the invoice has another charge (or is no longer open): this one is cancelled;
+     * - not paid, invoice open without a charge: this one becomes its charge.
+     */
+    public static function syncReference(PlatformInvoice $invoice, string $reference, ?int $amountPaidCents = null): PlatformInvoice
+    {
+        if ($reference === '' || $reference === (string) $invoice->provider_reference) {
+            return self::sync($invoice, $amountPaidCents);
+        }
+        $rail = self::railOf($reference);
+        $data = $rail === self::RAIL_PIX ? self::client()->dueCharge($reference) : self::client()->charge($reference);
+        if ($rail === self::RAIL_BOLETO && filled(data_get($data, 'custom_id')) && (string) data_get($data, 'custom_id') !== (string) $invoice->number) {
+            Log::warning('An Efí boleto of another invoice was ignored.', ['invoice' => $invoice->number, 'charge_id' => $reference]);
+
+            return $invoice;
+        }
+        $status = (string) ($data['status'] ?? '');
+        if (in_array($status, self::VOID_STATUSES, true)) {
+            return $invoice;
+        }
+        if (self::isPaidStatus($status)) {
+            if ($invoice->status === PlatformInvoice::STATUS_PAID) {
+                self::recordDoublePayment($invoice, $reference, self::receivedCents($rail, $data, $amountPaidCents) ?? $invoice->amount_cents);
+
+                return $invoice->fresh();
+            }
+            self::cancelAtBank($invoice);
+
+            return self::adopt($invoice, $rail, $reference, $data, recovered: true, findable: array_filter([(string) $invoice->provider_reference]), amountPaidCents: $amountPaidCents);
+        }
+        if (filled($invoice->provider_reference) || $invoice->status !== PlatformInvoice::STATUS_OPEN) {
+            self::cancelChargeAtBank($rail, $reference);
+
+            return $invoice;
+        }
+
+        return self::adopt($invoice, $rail, $reference, $data, recovered: true);
+    }
+
+    /**
+     * Amount received for a charge: the Pix payments it lists, or what the boleto notification brought.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private static function receivedCents(string $rail, array $data, ?int $amountPaidCents): ?int
+    {
+        if ($rail === self::RAIL_BOLETO) {
+            return $amountPaidCents ?? (is_numeric($data['total'] ?? null) ? (int) $data['total'] : null);
+        }
+        $received = array_sum(array_map(fn (array $pix) => (int) self::toCents($pix['valor'] ?? null), array_values(array_filter((array) ($data['pix'] ?? []), 'is_array'))));
+
+        return $received > 0 ? $received : null;
+    }
+
+    private static function recordDoublePayment(PlatformInvoice $invoice, string $reference, int $amountCents): void
+    {
+        $metadata = (array) $invoice->metadata;
+        $doubles = array_values(array_filter((array) ($metadata['double_payments'] ?? []), 'is_array'));
+        if (in_array($reference, array_map(fn (array $double) => (string) ($double['reference'] ?? ''), $doubles), true)) {
+            return;
+        }
+        $doubles[] = ['reference' => $reference, 'amount_cents' => $amountCents, 'detected_at' => now()->toIso8601String()];
+        $metadata['double_payments'] = $doubles;
+        $metadata['references'] = array_values(array_unique(array_map('strval', [...(array) ($metadata['references'] ?? []), $reference])));
+        $invoice->forceFill(['metadata' => $metadata])->save();
+        report(new \RuntimeException("Invoice {$invoice->number} was paid twice: the Efí charge {$reference} was paid after the invoice was settled. Refund one of the payments through Efí."));
+        audit_log('platform.invoice.double_payment', $invoice, ['reference' => $reference, 'amount_cents' => $amountCents], $invoice->team_id, 'system');
     }
 
     public static function hasPaymentData(PlatformInvoice $invoice): bool
@@ -869,15 +1191,39 @@ class PlatformBilling
         $count = 0;
         foreach ((array) ($payload['pix'] ?? []) as $pix) {
             $txid = (string) data_get($pix, 'txid', '');
-            $invoice = $txid === '' ? null : PlatformInvoice::query()->where('provider', self::PROVIDER)->where('provider_reference', $txid)->first();
+            $invoice = $txid === '' ? null : self::invoiceOfReference($txid);
             if ($invoice) {
-                PlatformSyncInvoiceJob::dispatch($invoice->id);
+                self::dispatchSync($invoice, $txid);
                 $count++;
             }
         }
         PlatformSetting::put('efi.last_webhook_at', now()->toIso8601String());
 
         return $count;
+    }
+
+    /**
+     * The invoice of a charge: the one whose current charge it is, or one an attempt whose answer
+     * was lost may have created it for (pending_refs), or one that had it before (references).
+     */
+    public static function invoiceOfReference(string $reference): ?PlatformInvoice
+    {
+        return PlatformInvoice::query()->where('provider', self::PROVIDER)->where('provider_reference', $reference)->first()
+            ?? PlatformInvoice::query()
+                ->where('provider', self::PROVIDER)
+                ->where(fn ($query) => $query
+                    ->whereRaw("jsonb_exists_any(metadata::jsonb -> 'pending_refs', array[cast(? as text)])", [$reference])
+                    ->orWhereRaw("jsonb_exists_any(metadata::jsonb -> 'references', array[cast(? as text)])", [$reference]))
+                ->latest('id')
+                ->first();
+    }
+
+    /**
+     * A charge that is not the current one of its invoice is checked by syncReference.
+     */
+    private static function dispatchSync(PlatformInvoice $invoice, string $reference, ?int $amountPaidCents = null): void
+    {
+        PlatformSyncInvoiceJob::dispatch($invoice->id, 0, $amountPaidCents, $reference === (string) $invoice->provider_reference ? null : $reference);
     }
 
     /**
@@ -888,22 +1234,44 @@ class PlatformBilling
     {
         $count = 0;
         $charges = [];
+        $customIds = [];
         foreach (self::client()->notification($token) as $change) {
             $chargeId = (string) data_get($change, 'identifiers.charge_id', '');
             if ($chargeId !== '') {
                 $charges[$chargeId] = data_get($change, 'status.current') === 'paid' && is_numeric(data_get($change, 'value')) ? (int) data_get($change, 'value') : ($charges[$chargeId] ?? null);
+                $customIds[$chargeId] = filled(data_get($change, 'custom_id')) ? (string) data_get($change, 'custom_id') : ($customIds[$chargeId] ?? null);
             }
         }
         foreach ($charges as $chargeId => $value) {
-            $invoice = PlatformInvoice::query()->where('provider', self::PROVIDER)->where('provider_reference', (string) $chargeId)->first();
+            $chargeId = (string) $chargeId;
+            $invoice = self::invoiceOfReference($chargeId) ?? self::invoiceOfCustomId($customIds[$chargeId] ?? null, $chargeId);
             if ($invoice) {
-                PlatformSyncInvoiceJob::dispatch($invoice->id, 0, $value);
+                self::dispatchSync($invoice, $chargeId, $value);
                 $count++;
             }
         }
         PlatformSetting::put('efi.last_webhook_at', now()->toIso8601String());
 
         return $count;
+    }
+
+    /**
+     * A boleto no invoice knows (its answer was lost): its custom_id is the number of its
+     * invoice, read from the boleto when the notification does not bring it.
+     */
+    private static function invoiceOfCustomId(?string $customId, string $chargeId): ?PlatformInvoice
+    {
+        if (blank($customId)) {
+            try {
+                $customId = (string) data_get(self::client()->charge($chargeId), 'custom_id', '');
+            } catch (\Throwable $e) {
+                report($e);
+
+                return null;
+            }
+        }
+
+        return $customId === '' ? null : PlatformInvoice::query()->where('provider', self::PROVIDER)->where('number', $customId)->first();
     }
 
     /**
@@ -915,8 +1283,12 @@ class PlatformBilling
             return $invoice;
         }
         self::cancelAtBank($invoice);
+        if (self::settlePendingAttempts($invoice)) {
+            return $invoice->fresh();
+        }
+        $invoice = $invoice->fresh();
         $metadata = (array) $invoice->metadata;
-        unset($metadata['void_reason'], $metadata['issue_attempts'], $metadata['issue_error'], $metadata['notified_at'], $metadata['rail']);
+        unset($metadata['void_reason'], $metadata['issue_attempts'], $metadata['issue_error'], $metadata['notified_at'], $metadata['rail'], $metadata['pending_refs'], $metadata['boleto_pending_since']);
         $invoice->forceFill([
             'status' => PlatformInvoice::STATUS_OPEN,
             'provider_reference' => null,
@@ -929,15 +1301,52 @@ class PlatformBilling
         return self::issue($invoice->fresh());
     }
 
+    /**
+     * Before a new charge: the charges of attempts whose answer was lost. One already paid settles
+     * the invoice (true: no other charge is issued); the others are cancelled at Efí. Those Efí
+     * could not tell about stay in references, so a payment notice still finds the invoice.
+     */
+    private static function settlePendingAttempts(PlatformInvoice $invoice): bool
+    {
+        [$found, $unchecked, $error] = self::pendingCharges($invoice);
+        if ($error) {
+            report($error);
+        }
+        foreach ($found as $charge) {
+            if (self::isPaidStatus($charge['status'])) {
+                return self::adoptRecovered($invoice, $found, $unchecked)->status === PlatformInvoice::STATUS_PAID;
+            }
+        }
+        foreach ($found as $charge) {
+            self::cancelChargeAtBank($charge['rail'], $charge['reference']);
+        }
+        $keep = [...$unchecked, ...array_column($found, 'reference')];
+        if ($keep !== []) {
+            $metadata = (array) $invoice->metadata;
+            $metadata['references'] = array_values(array_unique(array_map('strval', [...(array) ($metadata['references'] ?? []), ...$keep])));
+            $invoice->forceFill(['metadata' => $metadata])->save();
+        }
+
+        return false;
+    }
+
     public static function cancelInvoice(PlatformInvoice $invoice, string $actorType = 'user'): void
     {
         if ($invoice->status !== PlatformInvoice::STATUS_OPEN) {
             return;
         }
         self::cancelAtBank($invoice);
+        // A charge of an attempt whose answer was lost may have been paid (Efí also sends the
+        // boleto to the payer): that invoice is settled, never cancelled. The others are
+        // cancelled at Efí, so they can not be paid after the invoice.
+        if (self::settlePendingAttempts($invoice)) {
+            $invoice->refresh();
+
+            return;
+        }
         $invoice->forceFill([
             'status' => PlatformInvoice::STATUS_VOID,
-            'metadata' => array_merge((array) $invoice->metadata, ['void_reason' => 'superseded']),
+            'metadata' => array_merge(Arr::except((array) $invoice->metadata, ['pending_refs', 'boleto_pending_since']), ['void_reason' => 'superseded']),
         ])->save();
         audit_log('platform.invoice.cancelled', $invoice, [], $invoice->team_id, $actorType);
     }

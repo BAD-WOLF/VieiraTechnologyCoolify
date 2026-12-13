@@ -214,10 +214,11 @@ class AdminPlans extends Component
             return;
         }
         DB::transaction(function () use ($plan) {
-            $moved = PlatformTenant::query()->where('plan', $plan->slug)->update(['plan' => $this->replacement]);
-            PlatformTenant::query()->where('pending_plan', $plan->slug)->update(['pending_plan' => null, 'pending_interval' => null]);
+            // Invoices first: one found paid at Efí is settled on this plan, and its customer is moved below.
             PlatformInvoice::query()->where('plan', $plan->slug)->where('status', PlatformInvoice::STATUS_OPEN)->get()
                 ->each(fn (PlatformInvoice $invoice) => PlatformBilling::cancelInvoice($invoice, 'user'));
+            $moved = PlatformTenant::query()->where('plan', $plan->slug)->update(['plan' => $this->replacement]);
+            PlatformTenant::query()->where('pending_plan', $plan->slug)->update(['pending_plan' => null, 'pending_interval' => null]);
             audit_log('platform.plan.deleted', $plan, ['slug' => $plan->slug, 'moved_to' => $this->replacement, 'customers' => $moved], 0);
             $plan->delete();
         });

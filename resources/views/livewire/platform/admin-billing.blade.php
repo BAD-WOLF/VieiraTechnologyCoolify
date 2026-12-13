@@ -157,6 +157,9 @@
                 @if (data_get($invoice->metadata, 'issue_error'))
                     <span class="w-full text-xs text-error">{{ data_get($invoice->metadata, 'issue_error') }}</span>
                 @endif
+                @foreach ((array) data_get($invoice->metadata, 'double_payments', []) as $double)
+                    <span class="w-full text-xs text-error">{{ __('Paid twice (charge :reference): refund one of the payments through Efí', ['reference' => data_get($double, 'reference')]) }}</span>
+                @endforeach
             </div>
         @empty
             <div class="text-sm dark:text-neutral-400">{{ __('No invoices yet.') }}</div>

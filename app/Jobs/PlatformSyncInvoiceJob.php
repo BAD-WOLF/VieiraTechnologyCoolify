@@ -14,7 +14,9 @@ use Illuminate\Queue\SerializesModels;
 
 /**
  * Reads an invoice's charge from Efí. While Efí is still generating the payment data the job
- * checks again every 10 seconds (up to 2 minutes).
+ * checks again every 10 seconds (up to 2 minutes). A notice of another charge of the invoice (an
+ * attempt whose answer was lost, a duplicate, the charge of before) is checked by syncReference,
+ * also when the invoice is already paid, to tell a double payment.
  */
 class PlatformSyncInvoiceJob implements ShouldBeUniqueUntilProcessing, ShouldQueue
 {
@@ -26,15 +28,16 @@ class PlatformSyncInvoiceJob implements ShouldBeUniqueUntilProcessing, ShouldQue
 
     /**
      * @param  int|null  $amountPaidCents  amount received, when a notification brought it
+     * @param  string|null  $reference  charge named by a notice when it is not the current one of the invoice
      */
-    public function __construct(public int $invoiceId, public int $attempt = 0, public ?int $amountPaidCents = null)
+    public function __construct(public int $invoiceId, public int $attempt = 0, public ?int $amountPaidCents = null, public ?string $reference = null)
     {
         $this->onQueue('high');
     }
 
     public function uniqueId(): string
     {
-        return (string) $this->invoiceId;
+        return $this->invoiceId.(filled($this->reference) ? ':'.$this->reference : '');
     }
 
     /**
@@ -49,6 +52,11 @@ class PlatformSyncInvoiceJob implements ShouldBeUniqueUntilProcessing, ShouldQue
     {
         $invoice = PlatformInvoice::query()->find($this->invoiceId);
         if (! $invoice || $invoice->provider !== PlatformBilling::PROVIDER || ! EfiSettings::isConfigured()) {
+            return;
+        }
+        if (filled($this->reference) && $this->reference !== (string) $invoice->provider_reference) {
+            PlatformBilling::syncReference($invoice, (string) $this->reference, $this->amountPaidCents);
+
             return;
         }
         $invoice = PlatformBilling::sync($invoice, $this->amountPaidCents);
