@@ -2,6 +2,8 @@
 
 namespace App\Providers;
 
+use App\Actions\Docker\GetContainersStatus;
+use App\Actions\Platform\CoalescedContainersStatus;
 use App\Actions\Platform\CreatePlatformUser;
 use App\Actions\Platform\ProvisionTenant;
 use App\Exceptions\PlatformPolicyViolation;
@@ -107,6 +109,9 @@ class PlatformServiceProvider extends ServiceProvider
         PlatformConfig::apply();
         // Sign-up with the acceptance of the privacy policy and the terms (LGPD) on the platform.
         $this->app->singleton(CreatesNewUsers::class, CreatePlatformUser::class);
+        // The status checks of a server are coalesced on the platform: each open resource page
+        // asks for one every 10 seconds, of the whole server (ContainersStatusChecks).
+        $this->app->bind(GetContainersStatus::class, CoalescedContainersStatus::class);
         self::alignSubscriptionProvider();
         $this->app['router']->pushMiddlewareToGroup('web', PlatformRequireTwoFactor::class);
         $this->app['router']->pushMiddlewareToGroup('api', PlatformOperatorApiAllowlist::class);
