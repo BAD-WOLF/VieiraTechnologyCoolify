@@ -869,7 +869,8 @@ class TenantContainerPolicy
         return max(1, $replicas);
     }
 
-    public function memoryToMb(mixed $value): int
+    /** Megabytes of a Docker memory value ("512m", "1g", bytes as a number); 0 when unset or invalid. */
+    public static function memoryToMb(mixed $value): int
     {
         if (is_null($value) || $value === '' || $value === '0' || $value === 0) {
             return 0;

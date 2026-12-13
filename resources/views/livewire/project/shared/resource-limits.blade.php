@@ -5,6 +5,7 @@
             <x-forms.button canGate="update" :canResource="$resource" type='submit'>Save</x-forms.button>
         </div>
         <div class="">Limit your container resources by CPU & memory.</div>
+        @includeWhen(isPlatformTenant(platformTeamOf($resource) ?? 0), 'platform.partials.resource-limits', ['resource' => $resource])
         <h3 class="pt-4">Limit CPUs</h3>
         <div class="flex gap-2">
             <x-forms.input canGate="update" :canResource="$resource" placeholder="1.5"

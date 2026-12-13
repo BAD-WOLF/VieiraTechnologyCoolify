@@ -2396,7 +2396,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         }
         if ($applied['projects'] !== []) {
             $this->application_deployment_queue->addLogEntry('Other projects in the repository, each with its own root, compose and .env files: '
-                .collect($applied['projects'])->map(fn (array $project) => $project['root'].($project['submodule'] !== null ? ' (submodule)' : ''))->implode(', ')
+                .collect($applied['projects'])->map(fn (array $project) => '/'.$project['root'].($project['submodule'] !== null ? ' (submodule)' : ''))->implode(', ')
                 .'. They are not part of this application: deploy one too from Configuration, Other projects of the repository.');
         }
     }

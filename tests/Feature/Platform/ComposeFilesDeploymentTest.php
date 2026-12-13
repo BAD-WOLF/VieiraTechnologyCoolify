@@ -128,7 +128,7 @@ it('merges the chosen files with Docker Compose, gives ${VAR} the value of the .
         ->and(json_encode($repository))->not->toContain('synthetic-secret')
         ->and($log)->toContain('Merged compose.override.yaml over compose.yaml with Docker Compose')
         ->and($log)->toContain('The variables APP_URL of the compose file have the values of the .env of the repository')
-        ->and($log)->toContain('Other projects in the repository, each with its own root, compose and .env files: assets/front (submodule).');
+        ->and($log)->toContain('Other projects in the repository, each with its own root, compose and .env files: /assets/front (submodule).');
 });
 
 it('reads the merged compose file in the syntax Docker Compose writes: long ports, volumes and dependencies', function () {
@@ -241,6 +241,8 @@ it('deploys an application whose root is a submodule, with its own .env files', 
     expect($world['application']->fresh()->docker_compose_raw)->toBe(repositoryFiles()['assets/front/compose.yaml'])
         ->and($repository['next'])->toBe([])
         ->and(array_column($repository['projects'], 'root'))->toBe([''])
+        // The root of the repository is named as the configuration names it.
+        ->and(implode("\n", previewJobLog($world['job'])))->toContain('Other projects in the repository, each with its own root, compose and .env files: /. They are not part of this application')
         ->and($repository['environment']['files'])->toBe(['.env.production' => ['API' => 'https://api.example.com']])
         ->and(\App\Services\Platform\ComposeAnalysis::fresh($world['application'], 'holders'))->toBe(['assets/front']);
 });

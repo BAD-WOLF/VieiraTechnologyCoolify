@@ -66,8 +66,7 @@ class HardeningContext
             'service' => ['coolify.serviceid' => $resource->id],
             default => ['coolify.databaseid' => $resource->id],
         };
-        $maxCpus = max(0.0, (float) $quotas['cpus']);
-        $maxMemory = max(0, (int) $quotas['memory_mb']);
+        $limits = self::containerLimits($resource, $tenant);
 
         return new self(
             teamId: $team->id,
@@ -78,14 +77,45 @@ class HardeningContext
             bindRoots: $roots,
             allowedNetworks: array_values(array_unique($networks)),
             allowedHosts: DomainPolicy::hostsOwnedBy($team),
-            maxCpus: $maxCpus,
-            maxMemoryMb: $maxMemory,
-            defaultCpus: min((float) config('platform.container.default_cpus', 0.5), $maxCpus),
-            defaultMemoryMb: min((int) config('platform.container.default_memory_mb', 512), $maxMemory),
+            maxCpus: $limits['max_cpus'],
+            maxMemoryMb: $limits['max_memory_mb'],
+            defaultCpus: $limits['cpus'],
+            defaultMemoryMb: $limits['memory_mb'],
             pidsLimit: max(32, (int) ($quotas['pids_per_container'] ?? 256)),
             resourceIds: $resourceIds,
             dedicatedNode: self::isDedicatedNode($resource, $serverId),
         );
+    }
+
+    /**
+     * CPU and memory of a container of $resource that does not ask for its own: the number of CPUs
+     * and the maximum memory of the Resource Limits page of the resource when they are set, else
+     * the platform default; never more than the plan gives a container. A container that asks
+     * for its own (cpus, mem_limit or deploy.resources.limits in its compose file, which Coolify
+     * also writes from that page for the resources it builds the compose file of) keeps them,
+     * within the plan (TenantContainerPolicy::applyLimits).
+     *
+     * @return array{cpus: float, memory_mb: int, default_cpus: float, default_memory_mb: int, max_cpus: float, max_memory_mb: int}
+     */
+    public static function containerLimits(Model $resource, ?PlatformTenant $tenant = null): array
+    {
+        $tenant ??= PlatformTenant::forTeam(platformTeamOf($resource));
+        $quotas = $tenant->quotas();
+        $maxCpus = max(0.0, (float) $quotas['cpus']);
+        $maxMemory = max(0, (int) $quotas['memory_mb']);
+        $defaultCpus = min((float) config('platform.container.default_cpus', 0.5), $maxCpus);
+        $defaultMemory = min((int) config('platform.container.default_memory_mb', 512), $maxMemory);
+        $ownCpus = is_numeric(data_get($resource, 'limits_cpus')) ? (float) data_get($resource, 'limits_cpus') : 0.0;
+        $ownMemory = TenantContainerPolicy::memoryToMb(data_get($resource, 'limits_memory'));
+
+        return [
+            'cpus' => $ownCpus > 0 ? min($ownCpus, $maxCpus) : $defaultCpus,
+            'memory_mb' => $ownMemory > 0 ? min($ownMemory, $maxMemory) : $defaultMemory,
+            'default_cpus' => $defaultCpus,
+            'default_memory_mb' => $defaultMemory,
+            'max_cpus' => $maxCpus,
+            'max_memory_mb' => $maxMemory,
+        ];
     }
 
     /**
