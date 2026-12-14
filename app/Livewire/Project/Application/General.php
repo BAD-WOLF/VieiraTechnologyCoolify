@@ -366,7 +366,7 @@ class General extends Component
             $this->application->save();
             $this->dispatch('success', 'Domain generated.');
             if ($this->application->build_pack === 'dockercompose') {
-                $this->loadComposeFile(showToast: false);
+                $this->parseComposeFileAgain();
             }
 
             return $domain;
@@ -482,7 +482,7 @@ class General extends Component
             $this->application->custom_labels = base64_encode($this->customLabels);
             $this->application->save();
             if ($this->application->build_pack === 'dockercompose') {
-                $this->loadComposeFile(showToast: false);
+                $this->parseComposeFileAgain();
             }
             $this->dispatch('configurationChanged');
         } catch (\Throwable $e) {
