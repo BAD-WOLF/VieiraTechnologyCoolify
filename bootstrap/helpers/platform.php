@@ -95,10 +95,10 @@ function platformTenant(Team|int|null $team = null): ?PlatformTenant
 /**
  * Resolve the team that owns a resource-like model (applications, databases, services and their children).
  *
- * Parents are looked up by plain column queries, never loaded as models: guards call this while a
- * model is being saved, and loading a parent fires its own events (StandaloneRedis creates its
- * REDIS_USERNAME variable when it is retrieved, which would save a variable inside the guard of a
- * variable, endlessly).
+ * Parents are read a column at a time ($columnOf), never loaded as models, not even by value(),
+ * which loads one with the column: guards call this while a model is being saved, and loading a
+ * parent fires its own events (StandaloneRedis creates its REDIS_USERNAME variable when it is
+ * retrieved, a new row at each lookup when only the column was loaded).
  */
 function platformTeamOf(mixed $model): ?Team
 {
@@ -109,38 +109,41 @@ function platformTeamOf(mixed $model): ?Team
         return $model;
     }
 
-    $environmentOf = function (string $class, mixed $id): ?int {
+    // Only the column: the query of a model may select more (the counts Application adds to every query).
+    $columnOf = fn (string $class, mixed $id, string $column): mixed => $class::query()->whereKey($id)->toBase()->select($column)->value($column);
+
+    $environmentOf = function (string $class, mixed $id) use ($columnOf): ?int {
         if (blank($id) || ! class_exists($class) || ! is_subclass_of($class, Model::class)) {
             return null;
         }
         if ($class === ServiceApplication::class || $class === ServiceDatabase::class) {
-            $serviceId = $class::query()->whereKey($id)->value('service_id');
+            $serviceId = $columnOf($class, $id, 'service_id');
 
-            return $serviceId ? Service::query()->whereKey($serviceId)->value('environment_id') : null;
+            return $serviceId ? $columnOf(Service::class, $serviceId, 'environment_id') : null;
         }
         if ($class === ApplicationSetting::class || $class === ApplicationPreview::class) {
-            $applicationId = $class::query()->whereKey($id)->value('application_id');
+            $applicationId = $columnOf($class, $id, 'application_id');
 
-            return $applicationId ? Application::query()->whereKey($applicationId)->value('environment_id') : null;
+            return $applicationId ? $columnOf(Application::class, $applicationId, 'environment_id') : null;
         }
         static $withEnvironment = [];
         $withEnvironment[$class] ??= \Illuminate\Support\Facades\Schema::hasColumn((new $class)->getTable(), 'environment_id');
 
-        return $withEnvironment[$class] ? $class::query()->whereKey($id)->value('environment_id') : null;
+        return $withEnvironment[$class] ? $columnOf($class, $id, 'environment_id') : null;
     };
 
     $environmentId = match (true) {
         $model instanceof ServiceApplication, $model instanceof ServiceDatabase => $model->relationLoaded('service') && $model->service
             ? $model->service->environment_id
-            : Service::query()->whereKey($model->service_id)->value('environment_id'),
+            : $columnOf(Service::class, $model->service_id, 'environment_id'),
         $model instanceof ApplicationSetting, $model instanceof ApplicationPreview => $model->relationLoaded('application') && $model->application
             ? $model->application->environment_id
-            : Application::query()->whereKey($model->application_id)->value('environment_id'),
+            : $columnOf(Application::class, $model->application_id, 'environment_id'),
         $model instanceof LocalFileVolume, $model instanceof LocalPersistentVolume => $environmentOf((string) $model->resource_type, $model->resource_id),
         $model instanceof EnvironmentVariable => $environmentOf((string) $model->resourceable_type, $model->resourceable_id),
         $model instanceof ScheduledTask => $model->application_id
-            ? Application::query()->whereKey($model->application_id)->value('environment_id')
-            : Service::query()->whereKey($model->service_id)->value('environment_id'),
+            ? $columnOf(Application::class, $model->application_id, 'environment_id')
+            : $columnOf(Service::class, $model->service_id, 'environment_id'),
         $model instanceof ScheduledDatabaseBackup, $model instanceof S3Storage => false,
         $model instanceof Model && isset($model->environment_id) => $model->environment_id,
         default => null,
@@ -150,8 +153,8 @@ function platformTeamOf(mixed $model): ?Team
         return $model->team_id !== null ? Team::find($model->team_id) : null;
     }
     if (filled($environmentId)) {
-        $teamId = Environment::query()->join('projects', 'projects.id', '=', 'environments.project_id')
-            ->where('environments.id', $environmentId)->value('projects.team_id');
+        $teamId = Environment::query()->toBase()->join('projects', 'projects.id', '=', 'environments.project_id')
+            ->where('environments.id', $environmentId)->select('projects.team_id')->value('projects.team_id');
 
         return $teamId !== null ? Team::find($teamId) : null;
     }

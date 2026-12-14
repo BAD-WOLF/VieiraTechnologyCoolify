@@ -7,6 +7,7 @@ use App\Livewire\Project\New\SimpleDockerfile;
 use App\Models\Application;
 use App\Models\ApplicationDeploymentQueue;
 use App\Models\Environment;
+use App\Models\EnvironmentVariable;
 use App\Models\GithubApp;
 use App\Models\InstanceSettings;
 use App\Models\PlatformRegion;
@@ -16,6 +17,7 @@ use App\Models\Project;
 use App\Models\Server;
 use App\Models\Service;
 use App\Models\StandaloneDocker;
+use App\Models\StandaloneRedis;
 use App\Models\Team;
 use App\Models\User;
 use App\Services\Platform\ComposeRepair;
@@ -283,6 +285,26 @@ it('creates every kind of database from the catalog', function () {
     }
 
     expect($failures)->toBe([]);
+});
+
+it('creates a Redis database with one username variable, and no variable without a resource', function () {
+    $world = journeyWorld();
+
+    $response = $this->get(route('project.resource.create', [
+        'project_uuid' => $world['project']->uuid,
+        'environment_uuid' => $world['environment']->uuid,
+        'type' => 'redis', 'destination' => $world['destination']->uuid, 'server_id' => $world['node']->id,
+    ]));
+
+    // The guards of the platform loaded the database while it was created, and a Redis database
+    // creates its REDIS_USERNAME variable when it is loaded: a copy of it, and one more row without
+    // a resource at each lookup of its team.
+    $redis = StandaloneRedis::query()->sole();
+    expect($response->isRedirect())->toBeTrue()
+        ->and(EnvironmentVariable::query()->where('resourceable_type', StandaloneRedis::class)->where('resourceable_id', $redis->id)->orderBy('key')->pluck('key')->all())->toBe(['REDIS_PASSWORD', 'REDIS_USERNAME'])
+        ->and(EnvironmentVariable::query()->whereNull('resourceable_id')->count())->toBe(0)
+        ->and(platformTeamOf($redis->environment_variables()->first())?->id)->toBe($world['team']->id)
+        ->and(EnvironmentVariable::query()->whereNull('resourceable_id')->count())->toBe(0);
 });
 
 it('creates every one-click service offered to customers, ready to deploy', function () {

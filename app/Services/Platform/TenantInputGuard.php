@@ -71,7 +71,9 @@ class TenantInputGuard
     {
         $errors = [];
         foreach (self::rulesFor($model) as $field => $rule) {
-            if ($model->exists && ! $model->isDirty($field)) {
+            // Only what is set on the model: a field that is not a column is an accessor, and
+            // reading it can save (the Redis username creates its variable when it is read).
+            if (! array_key_exists($field, $model->getAttributes()) || ($model->exists && ! $model->isDirty($field))) {
                 continue;
             }
             $value = $model->getAttribute($field);
@@ -298,9 +300,24 @@ class TenantInputGuard
         return null;
     }
 
+    /**
+     * The resource of a volume, loaded without its events: the guard runs while the volume is
+     * saved, often inside the creation of the resource, and a resource reacts to being loaded
+     * (a Redis database creates its REDIS_USERNAME variable, which its creation then creates again).
+     */
+    private static function resourceOf(Model $volume): ?Model
+    {
+        $class = (string) $volume->resource_type;
+        if (! class_exists($class) || ! is_subclass_of($class, Model::class)) {
+            return null;
+        }
+
+        return Model::withoutEvents(fn () => $class::query()->find($volume->resource_id));
+    }
+
     private static function hostPath(string $path, Model $volume): ?string
     {
-        $resource = class_exists((string) $volume->resource_type) ? $volume->resource_type::find($volume->resource_id) : null;
+        $resource = self::resourceOf($volume);
         $roots = PathPolicy::rootsFor($resource);
         if (! PathPolicy::isWithin($path, $roots)) {
             return 'Host paths must stay inside the resource directory on the platform. Use a volume instead.';
@@ -314,7 +331,7 @@ class TenantInputGuard
         if (! preg_match('/^[A-Za-z0-9][A-Za-z0-9_.\-]{0,254}$/', $name)) {
             return 'Invalid volume name.';
         }
-        $resource = class_exists((string) $volume->resource_type) ? $volume->resource_type::find($volume->resource_id) : null;
+        $resource = self::resourceOf($volume);
         if ($resource instanceof ServiceApplication || $resource instanceof ServiceDatabase) {
             $resource = $resource->service;
         }
