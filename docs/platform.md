@@ -525,7 +525,10 @@ plataforma usam root.
   essa porta no domínio (`http://mail.exemplo.com:8025`: a porta é do container, o endereço público
   não muda), sobe o serviço de novo com a rota nova e diz isso no log; a porta fica no campo do
   domínio, onde você a troca. As outras portas são outros protocolos do serviço, que os outros
-  serviços usam direto, e não contam para a rota.
+  serviços usam direto, e não contam para a rota. Um container que não expõe porta nenhuma é testado
+  na 80, o padrão do proxy, e o log pede a porta no domínio se ela não responde. Quando o Docker não
+  consegue dizer as portas do container (o comando falhou), o deploy não testa essa rota e diz isso,
+  em vez de culpar uma porta que ele não leu.
 - Um serviço que não fala HTTP (php-fpm, um banco), achado assim em dois testes seguidos, perde o
   domínio e a rota (um domínio ali só daria 502), sobe de novo sem eles, e os serviços que dependem
   dele (`depends_on`) são reiniciados para achar o container novo. O log diz "Corrigido

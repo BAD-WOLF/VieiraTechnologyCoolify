@@ -201,7 +201,30 @@ it('tells a port its container exposes that does not listen yet from a port only
     'no port in the domain: the one it exposes' => [null, '8000/tcp ', 'Service app was not listening yet on port 8000, the port its container exposes, where the proxy sends app.example.com, 0 seconds after it started'],
     'the port it exposes in the domain' => [8000, '8000/tcp 9000/tcp ', 'Service app was not listening yet on port 8000, the port its container exposes'],
     'a port only the domain names' => [8001, '8000/tcp ', 'Service app does not listen on port 8001, where the proxy sends app.example.com: set the port in the domain'],
+    // Nothing exposed: port 80 is the default of the proxy, not a port of the container.
+    'no port in the domain, none exposed' => [null, '', 'Service app does not listen on port 80, where the proxy sends app.example.com: set the port in the domain'],
 ]);
+
+it('does not check the port of a domain when Docker can not tell the ports of the container', function () {
+    ['job' => $job] = previewJobWorld(0);
+    (fn () => $this->probe_wait = 0)->call($job);
+    $GLOBALS['probedCommands'] = [];
+    Process::fake(function (PendingProcess $process) {
+        $GLOBALS['probedCommands'][] = (string) $process->command;
+        if (str_contains($process->command, '.Config.ExposedPorts')) {
+            return Process::result(errorOutput: 'Error response from daemon: No such object: app-1', exitCode: 1);
+        }
+
+        return Process::result(output: 'protocol closed');
+    });
+    $labels = ['traefik.enable=true', 'traefik.http.routers.http-0-app-app.rule=Host(`app.example.com`) && PathPrefix(`/`)'];
+
+    previewJobCall($job, 'check_compose_routes', ['services' => ['app' => ['labels' => $labels]]], [['service' => 'app', 'name' => 'app-1', 'state' => 'running']]);
+
+    expect(previewJobLog($job))->toContain('The ports service app exposes could not be read from Docker, so the port its domain goes to was not checked.')
+        ->and(collect(previewJobLog($job))->contains(fn (string $line) => str_starts_with($line, 'Service app ')))->toBeFalse()
+        ->and(collect($GLOBALS['probedCommands'])->contains(fn (string $command) => str_contains($command, 'probe-service.sh')))->toBeFalse();
+});
 
 it('keeps the domain of a service that answers otherwise when probed again', function () {
     $world = previewJobWorld(0);

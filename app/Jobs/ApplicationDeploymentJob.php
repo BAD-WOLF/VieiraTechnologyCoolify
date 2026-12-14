@@ -2001,8 +2001,14 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
             }
             $field = $this->original_service_name($service);
             $hosts = isset($upstreamHosts[$service]) ? [$upstreamHosts[$service]] : $route['hosts'];
-            // Without a port in the domain, the proxy uses the one the container exposes.
-            $ports = $route['port'] !== null ? [$route['port']] : $this->exposed_ports($running[$service]);
+            $exposed = $this->exposed_ports($running[$service]);
+            if ($route['port'] === null && $exposed === null) {
+                $this->application_deployment_queue->addLogEntry("The ports service {$service} exposes could not be read from Docker, so the port its domain goes to was not checked.");
+
+                continue;
+            }
+            // Without a port in the domain, the proxy uses the one the container exposes (80 when it exposes none).
+            $ports = $route['port'] !== null ? [$route['port']] : ($exposed ?: [80]);
             $probe = fn (int $port) => ServiceProtocols::parse((string) instant_remote_process(
                 [ServiceProtocols::probeCommand($this->deployment_uuid, $service, $port, array_values(array_unique([...$hosts, 'localhost', $service])))], $this->server, false
             ));
@@ -2049,7 +2055,7 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
                         .($this->pull_request_id === 0 ? ". Change or clear \"Host sent to {$field}\" next to its domain: an application that builds its links from the Host sees {$served}." : ' (in this preview; the application keeps its settings).'));
                 }
                 // A port the container exposes may still be starting; one only the domain names may be wrong.
-                $waited = $result['protocol'] === 'closed' && in_array($port, $route['port'] === null ? $ports : $this->exposed_ports($running[$service]), true) ? $this->probe_wait : null;
+                $waited = $result['protocol'] === 'closed' && in_array($port, $exposed ?? [], true) ? $this->probe_wait : null;
                 $diagnosed = ServiceProtocols::diagnose($service, $port, $result, $served !== null ? [$served] : $hosts, $unroutable && ! $routedByUser, $field, $routedByUser, $waited);
                 foreach ($diagnosed as [$level, $message]) {
                     $this->application_deployment_queue->addLogEntry($message, $level === 'error' ? 'stderr' : 'stdout');
@@ -2101,14 +2107,16 @@ class ApplicationDeploymentJob implements ShouldBeEncrypted, ShouldQueue
         return $hosts;
     }
 
-    /** @return list<int> the TCP ports the image of a container exposes (80 when none: what the proxy uses) */
-    private function exposed_ports(string $container): array
+    /** @return ?list<int> the TCP ports a container exposes: [] when none, null when Docker could not tell (the command failed) */
+    private function exposed_ports(string $container): ?array
     {
-        $output = (string) instant_remote_process(['docker inspect -f '.escapeshellarg('{{range $port, $_ := .Config.ExposedPorts}}{{$port}} {{end}}').' '.escapeshellarg($container)], $this->server, false);
+        $output = instant_remote_process(['docker inspect -f '.escapeshellarg('{{range $port, $_ := .Config.ExposedPorts}}{{$port}} {{end}}').' '.escapeshellarg($container)], $this->server, false);
+        if ($output === null) {
+            return null;
+        }
         preg_match_all('#(\d+)/tcp#', $output, $matches);
-        $ports = array_values(array_unique(array_map('intval', $matches[1])));
 
-        return $ports === [] ? [80] : $ports;
+        return array_values(array_unique(array_map('intval', $matches[1])));
     }
 
     /**
