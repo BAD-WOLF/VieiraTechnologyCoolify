@@ -235,6 +235,36 @@ it('keeps domains exclusive between tenants and protects platform hosts', functi
     expect($own->exists)->toBeTrue();
 });
 
+it('keeps the names inside a domain, and above it, with the team that uses it', function () {
+    $platform = tenancyPlatform();
+    config(['platform.plans.pro.quotas.resources' => 20, 'platform.plans.pro.quotas.custom_domains' => 20]);
+    $victim = tenancyTenant($platform['node']);
+    $attacker = tenancyTenant($platform['node']);
+    tenancyApplication($victim, ['fqdn' => 'https://shop.example.com']);
+    tenancyApplication($victim, ['fqdn' => 'https://store.apps.example.com']);
+    tenancyApplication($victim, ['build_pack' => 'dockercompose', 'docker_compose_domains' => json_encode(['api' => ['domain' => 'https://api.blog.example.com']])]);
+
+    // Inside a name of another team: it could set the cookies of that name, and is the same site.
+    expect(fn () => tenancyApplication($attacker, ['fqdn' => 'https://api.shop.example.com']))
+        ->toThrow(PlatformPolicyViolation::class, '"api.shop.example.com" is inside "shop.example.com", which another account uses');
+    expect(fn () => tenancyApplication($attacker, ['fqdn' => 'https://x.store.apps.example.com']))
+        ->toThrow(PlatformPolicyViolation::class, 'is inside "store.apps.example.com"');
+    expect(fn () => tenancyApplication($attacker, ['build_pack' => 'dockercompose', 'docker_compose_domains' => json_encode(['web' => ['domain' => 'http://a.b.shop.example.com:8080/x']])]))
+        ->toThrow(PlatformPolicyViolation::class, 'is inside "shop.example.com"');
+    // Above a name of another team, also one of its compose services.
+    expect(fn () => tenancyApplication($attacker, ['fqdn' => 'https://example.com']))
+        ->toThrow(PlatformPolicyViolation::class, '"example.com" is above "');
+    expect(fn () => tenancyApplication($attacker, ['fqdn' => 'https://blog.example.com']))
+        ->toThrow(PlatformPolicyViolation::class, '"blog.example.com" is above "api.blog.example.com"');
+
+    expect(DomainPolicy::relatedHostOfOtherTeam('api.shop.example.com', $victim['team']->id))->toBeNull()
+        ->and(DomainPolicy::relatedHostOfOtherTeam('shop.example.com.br', $attacker['team']->id))->toBeNull()
+        ->and(DomainPolicy::relatedHostOfOtherTeam('myshop.example.com', $attacker['team']->id))->toBeNull();
+    // The team nests its own names as it likes (a front and its API on the same site).
+    expect(tenancyApplication($victim, ['fqdn' => 'https://api.shop.example.com'])->exists)->toBeTrue()
+        ->and(tenancyApplication($attacker, ['fqdn' => 'https://myshop.example.com'])->exists)->toBeTrue();
+});
+
 it('limits custom domains per plan', function () {
     $platform = tenancyPlatform();
     $world = tenancyTenant($platform['node'], 'basic');

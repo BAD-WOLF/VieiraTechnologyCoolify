@@ -391,6 +391,12 @@ portas, imagens, caminhos, domínios (sem domínio reservado ou de outro tenant)
 plano (bancos, Docker Compose, backups, previews, bancos públicos e exportação de logs) e o destino do
 recurso (só destinos do próprio tenant).
 
+Um nome dentro de um domínio de outro tenant (`api.loja.cliente.com` quando outro usa
+`loja.cliente.com`), ou acima dele, também é recusado: para o navegador os dois são o mesmo site, e um
+pode gravar cookies para o outro. Dentro dos próprios domínios o cliente aninha à vontade: um front em
+`loja.cliente.com` e a API em `api.loja.cliente.com` ficam no mesmo site, e os cookies `SameSite` da API
+funcionam no front.
+
 ### Serviços de um clique
 
 Os clientes veem os templates que a plataforma consegue rodar isolados (`ServiceTemplates`), já ajustados

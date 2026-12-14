@@ -12,7 +12,8 @@ use App\Models\Team;
 
 /**
  * Domains are a global namespace on the shared proxies: a host claimed by one team can not be
- * used by any other team (any scheme, port or path), and platform hosts are reserved.
+ * used by any other team (any scheme, port or path), nor a name inside it or above it (they would
+ * share cookies and the browser site), and platform hosts are reserved.
  */
 class DomainPolicy
 {
@@ -200,11 +201,94 @@ class DomainPolicy
             $owner = self::ownerOf($host);
             if (! is_null($owner) && $owner !== $teamId) {
                 $violations[] = "The domain \"{$host}\" is already used by another account.";
+
+                continue;
+            }
+            $related = self::relatedHostOfOtherTeam($host, $teamId);
+            if (! is_null($related)) {
+                $violations[] = "The domain \"{$host}\" is ".(str_ends_with($host, '.'.$related) ? 'inside' : 'above')." \"{$related}\", which another account uses: a name inside another shares its cookies and its site in the browser.";
             }
         }
         if (count($violations) > 0) {
             throw new PlatformPolicyViolation($violations, 'Domain not allowed');
         }
+    }
+
+    /**
+     * A host of another team that $host is inside of (shop.example.com for api.shop.example.com) or
+     * that is inside $host, or null. Such names share cookies (one can set them for the other) and
+     * the browser counts them as one site (SameSite cookies, CSRF checks), so they stay with one
+     * team, which may nest its own names as it likes.
+     */
+    public static function relatedHostOfOtherTeam(string $host, int $teamId): ?string
+    {
+        $labels = explode('.', $host);
+        for ($i = 1; $i < count($labels) - 1; $i++) {
+            $parent = implode('.', array_slice($labels, $i));
+            $owner = self::ownerOf($parent);
+            if (! is_null($owner) && $owner !== $teamId) {
+                return $parent;
+            }
+        }
+        foreach (self::hostsInside($host) as $child => $owner) {
+            if ($owner !== $teamId) {
+                return $child;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Hosts in use inside $host (api.shop.example.com for shop.example.com), with the team of each.
+     *
+     * @return array<string, int>
+     */
+    private static function hostsInside(string $host): array
+    {
+        $suffix = '.'.$host;
+        $like = '%'.str_replace(['%', '_'], ['\%', '\_'], $suffix).'%';
+        $inside = fn (array $hosts) => array_filter($hosts, fn (string $candidate) => str_ends_with($candidate, $suffix));
+        $found = [];
+        $applications = Application::query()->withoutGlobalScopes()
+            ->where(fn ($query) => $query->where('fqdn', 'like', $like)->orWhere('docker_compose_domains', 'like', $like))
+            ->with('environment.project:id,team_id')
+            ->get(['id', 'fqdn', 'docker_compose_domains', 'environment_id']);
+        foreach ($applications as $application) {
+            foreach ($inside(array_merge(self::hostsFromFqdnList($application->fqdn), self::hostsFromComposeDomains($application->docker_compose_domains))) as $child) {
+                $found[$child] = (int) data_get($application, 'environment.project.team_id');
+            }
+        }
+        $previews = ApplicationPreview::query()
+            ->where(fn ($query) => $query->where('fqdn', 'like', $like)->orWhere('docker_compose_domains', 'like', $like))
+            ->get(['id', 'fqdn', 'docker_compose_domains', 'application_id']);
+        foreach ($previews as $preview) {
+            $children = $inside(array_merge(self::hostsFromFqdnList($preview->fqdn), self::hostsFromComposeDomains($preview->docker_compose_domains)));
+            $application = $children === [] ? null : Application::query()->withoutGlobalScopes()->with('environment.project:id,team_id')->find($preview->application_id);
+            foreach ($children as $child) {
+                $found[$child] = (int) data_get($application, 'environment.project.team_id');
+            }
+        }
+        $serviceApplications = ServiceApplication::query()
+            ->where('fqdn', 'like', $like)
+            ->with('service.environment.project:id,team_id')
+            ->get(['id', 'fqdn', 'service_id']);
+        foreach ($serviceApplications as $serviceApplication) {
+            foreach ($inside(self::hostsFromFqdnList($serviceApplication->fqdn)) as $child) {
+                $found[$child] = (int) data_get($serviceApplication, 'service.environment.project.team_id');
+            }
+        }
+        foreach (self::serviceDomainVariables() as $variable) {
+            foreach ($inside(self::hostsFromFqdnList((string) $variable->value)) as $child) {
+                $found[$child] = (int) Service::query()
+                    ->whereKey($variable->resourceable_id)
+                    ->join('environments', 'environments.id', '=', 'services.environment_id')
+                    ->join('projects', 'projects.id', '=', 'environments.project_id')
+                    ->value('projects.team_id');
+            }
+        }
+
+        return $found;
     }
 
     /**
