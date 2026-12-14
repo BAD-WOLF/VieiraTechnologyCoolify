@@ -92,12 +92,17 @@ class SshMultiplexingHelper
         return true;
     }
 
+    /**
+     * The master of the shared connection takes no new sessions and exits when the running ones end
+     * ("-O stop"). "-O exit" ended them: a refresh (a connection 30 minutes old, or slower than the
+     * health check on a busy server) killed a build in the middle, without an error.
+     */
     public static function removeMuxFile(Server $server)
     {
         $sshConfig = self::serverSshConfiguration($server);
         $muxSocket = $sshConfig['muxFilename'];
 
-        $closeCommand = "ssh -O exit -o ControlPath=$muxSocket ";
+        $closeCommand = "ssh -O stop -o ControlPath=$muxSocket ";
         if (data_get($server, 'settings.is_cloudflare_tunnel')) {
             $closeCommand .= '-o ProxyCommand="cloudflared access ssh --hostname %h" ';
         }
